@@ -103,7 +103,7 @@
       <p>@@SUMMARY@@</p>
       <p class="role-summary">@@ROLE_SUMMARY@@ Identity, access, attention and context sources stay with the Agent Instance.</p>
       <figure>
-        <div class="map-scroll" role="region" tabindex="0" aria-label="Scrollable project map"><a href="ecosystem/map.svg"><img src="ecosystem/map.svg" width="1200" height="894" alt="Vigil: ecosystem roles and project relationships. Constellation Instance uses Vigil. Vigil contains an ACP bridge and conductor, follow-ups and background work, and a mind with memory and a presence brief. The conductor uses the selected runtime; the mind optionally uses decision models."></a></div>
+        <div class="map-scroll" role="region" tabindex="0" aria-label="Scrollable project map"><a href="ecosystem/map.svg"><img src="ecosystem/map.svg" width="1200" height="894" alt="Vigil: ecosystem roles and project relationships. Constellation Instance uses Vigil. Vigil contains an ACP bridge and conductor, timers and read-only source monitors, and a mind with audience-scoped memory, commitments and a private owner outbox. The conductor uses the selected runtime; the mind optionally uses decision models."></a></div>
         <figcaption>Scroll the map or <a href="ecosystem/map.svg">open it full size</a>. Role highlights describe scope, not proof of complete contract conformance.</figcaption>
       </figure>
       <ul class="relations">
@@ -128,7 +128,7 @@ bash install.sh --name Polaris --owner-name Ada \
   --workspace "$HOME/.local/share/agent-instance/polaris/workspace"</code></pre>
         </li>
         <li>
-          <div><h3>Choose a model and start</h3><p>Everything after <code>--</code> goes to the engine unchanged, so any provider is set up the way the engine's own documentation describes.</p></div>
+          <div><h3>Choose a model and start</h3><p>Everything after <code>--</code> goes to the engine unchanged, so any provider is set up the way the engine's own documentation describes. The example below starts Linux systemd; on macOS use the installer's printed <code>launchctl bootstrap</code> instruction after configuring the engine.</p></div>
           <pre tabindex="0"><code>VIGIL=~/.local/share/vigil/polaris/venv/bin/vigil
 H=~/.local/share/vigil/polaris
 $VIGIL --home $H secret model-key --from-env ANTHROPIC_API_KEY

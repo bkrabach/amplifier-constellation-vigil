@@ -336,7 +336,7 @@ Logs are in `logs/` under the home: `vigil.log` for the daemon, `shim.log` for b
 <!-- ecosystem-map:start -->
 ## Where this fits
 
-An always-on engine that an Agent Instance can select. Outside it is an ordinary ACP agent; inside, a daemon keeps memory and a schedule and drives a runtime of your choice.
+An always-on engine an Agent Instance selects. A daemon drives any ACP runtime, keeps audience-scoped memory and commitments, and optionally checks read-only sources for private, budgeted owner delivery.
 
 Supports: Agent Instance.
 
