@@ -118,7 +118,7 @@
 
     <section id="start" class="start" aria-labelledby="start-title">
       <h2 id="start-title">Get started</h2>
-      <p class="section-copy">You need Linux with systemd user services, Python 3.12 or newer, and a model credential. Run everything as the OS user who owns the agent.</p>
+      <p class="section-copy">Use Linux with systemd user services, or macOS with a LaunchAgent, plus Python 3.12 or newer and a model credential. Run everything as the OS user who owns the agent. macOS service rendering is tested; live launchd and provider qualification still need a canary.</p>
       <ol>
         <li>
           <div><h3>Install it for one agent</h3><p>From a checkout of the repository. This creates a private home with its own Python environment, a pinned and checksummed runtime, and a user service that keeps the daemon awake.</p></div>
@@ -154,9 +154,9 @@ $VIGIL --home $H status</code></pre>
       <h2 id="limits-title">What to know first</h2>
       <p>Vigil is a young project, at version 0.1.34. These are its real edges today.</p>
       <dl>
-        <div><dt>Experiences decide when the agent speaks</dt><dd>No Constellation experience lets an agent post on its own. Vigil reaches a quiet conversation through its connector's follow-up tool where one exists (Slack, and the game in the connector versions that have it); elsewhere, a held thought is delivered on the next message there or the next time that person talks to the agent.</dd></div>
+        <div><dt>Experiences decide when the agent speaks</dt><dd>The private owner outbox supports paired polling intake, not unsolicited prompts in live connector sessions. Optional read-only source monitors stay quiet when compared values are unchanged. A consumer must implement intake; an outbox receipt is not proof of a notification or human reading.</dd></div>
         <div><dt>Shared memory needs someone in common</dt><dd>A memory from a shared space surfaces in another place only when a person present was part of it. Across surfaces that requires their accounts to be linked, and Vigil links them only on evidence a surface can vouch for.</dd></div>
-        <div><dt>Checked on Linux</dt><dd>The installer and the service use systemd user units. The same scenario passes with the native engine on Anthropic, OpenAI and Gemini models, and with Claude Agent, Codex, OpenCode and Copilot CLI as the runtime. Gemini CLI passes once its workspace is trusted.</dd></div>
+        <div><dt>Private assistant is opt-in</dt><dd>The personal-assistant profile defaults to strict cross-space privacy, private commitments and a conservative attention budget. Linux keeps systemd units; macOS has LaunchAgent generation and verified Runtime hashes, not signed/notarized bundles or a live migration certification. See the README for enrollment and remaining checks.</dd></div>
       </dl>
       <p class="small">The <a href="https://github.com/bkrabach/amplifier-constellation-vigil#limits-to-know-about">README lists every limit</a> and the <a href="https://github.com/bkrabach/amplifier-constellation-vigil/blob/main/docs/DESIGN.md">design document</a> explains the choices behind them. Component documentation defines what is available; this page explains the direction.</p>
     </section>

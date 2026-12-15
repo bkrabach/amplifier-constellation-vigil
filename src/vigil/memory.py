@@ -427,7 +427,7 @@ class Memory:
             scene.actor_person = "owner"
         # A one-to-one conversation with a signed-in identity of the owner is owner-private
         # even when the experience has no context provider to say so.
-        if scene.audience == "dm" and scene.actor_person == "owner":
+        if scene.audience == "dm" and scene.actor_person == "owner" and not scene.audience_attested:
             scene.audience = "owner"
 
     # ---- notes ---------------------------------------------------------------------

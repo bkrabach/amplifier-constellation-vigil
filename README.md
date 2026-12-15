@@ -51,7 +51,7 @@ bash install.sh --name Polaris --owner-name Ada \
   --identity slack:T0123456=U0ABCDEF
 ```
 
-This creates `~/.local/share/vigil/polaris` with its own Python environment and a pinned, checksummed runtime, and a `vigil-polaris` user service. The checkout is not needed afterwards. Then:
+This creates `~/.local/share/vigil/polaris` with its own Python environment and Runtime 0.15.21, checked against pinned archive and binary hashes. Linux gets a `vigil-polaris` systemd user service; macOS gets `~/Library/LaunchAgents/io.vigil.polaris.plist`. The checkout is not needed afterwards. Then, on Linux:
 
 ```bash
 VIGIL=~/.local/share/vigil/polaris/venv/bin/vigil
@@ -67,6 +67,98 @@ $VIGIL --home $H engine init -- --provider anthropic --model claude-opus-5-5 \
 systemctl --user start vigil-polaris
 $VIGIL --home $H status
 ```
+
+On macOS, configure the engine first, then run `launchctl bootstrap gui/$(id -u) "$HOME/Library/LaunchAgents/io.vigil.polaris.plist"`. For an already loaded service, wait for idle before `launchctl kickstart -k gui/$(id -u)/io.vigil.polaris`. The LaunchAgent has private logs, `UMask=0077`, KeepAlive and RunAtLoad. Preview without installing or downloading: `bash install.sh --name Polaris --dry-run` (or `--dry-run --platform Darwin` from Linux). Python 3.12+ is required; `uv` can provision it. Runtime 0.15.20 remains available via `engine install --version 0.15.20`.
+
+Both macOS architectures have verified published hashes and plist-generation tests, **not a live launchd certification**. The published Runtime artifacts are not signed/notarized. A Mac canary must check Gatekeeper, service startup/shutdown, provider credentials and exact ACP resume before migration.
+
+For an existing agent, a fresh empty native runtime home is **not** a session migration. Preserve the original runtime home/session identities through an explicitly reviewed binding or tested backup/restore, keep the Instance workspace unchanged, and verify exact saved-session resume before switching the live backend. Installing Vigil does not import an existing agent's history or connector credentials.
+
+### Opt-in personal assistant (read and draft)
+
+`vigil init --profile personal-assistant` (or the same installer flag) writes `mind.profile = "personal_assistant"`, strict cross-space privacy and a conservative attention budget. Existing homes are not rewritten. With only the profile setting, `cross_space` defaults to `strict`; an explicit `cross_space` setting still wins. Notes deliberately marked `anywhere` retain their existing semantics; the preset is not a workspace-file sandbox or a previewable personal-to-team handoff.
+
+The daemon can check operator-enrolled read-only MCP sources independently of long-running delegated tasks. WorkIQ is a source, not a scheduler or authority provider. **Enroll the exact bridge tool and arguments after inspecting its schema**; the illustrative `snapshot` tool below is not a claimed WorkIQ API:
+
+```toml
+[mind]
+profile = "personal_assistant"
+cross_space = "strict"
+
+[attention_budget]
+quiet_hours_start = "20:00"
+quiet_hours_end = "08:00"
+max_interrupts_per_day = 3
+briefing_times = ["08:00", "16:00"]
+exception_senders = []
+exception_keywords = []
+
+[[monitors]]
+id = "work-calendar"
+interval_minutes = 30           # alternatively daily_at = "08:00"
+timezone = "America/Los_Angeles"
+source_secret = "workiq-source"
+tool = "snapshot"               # replace with the exact reviewed read-only tool
+arguments = { scope = "calendar" }
+compared_path = "/items"        # RFC6901 pointer into a complete stable snapshot
+cursor_path = "/cursor"
+cursor_argument = "since"
+kind = "briefing"               # briefing (default), fyi, or explicitly opted-in interrupt
+notify_on_first = false         # silently establish the first comparison baseline
+draft = false                  # optional native read_only synthesis on changes only
+```
+
+Enroll a **private** JSON descriptor with `vigil --home HOME secret workiq-source --file PRIVATE_FILE`:
+
+```json
+{"type":"http","url":"http://127.0.0.1:49000/mcp","headers":[],"read_only_tools":["snapshot"]}
+```
+
+The URL above is illustrative. Real Authorization headers belong only in that private descriptor, never in `vigil.toml`, events or logs. Both the operator's `read_only_tools` grant and the server's `readOnlyHint: true` are required. A missing annotation fails closed; review/fix the bridge rather than granting writes. This slice supports HTTP MCP, not stdio tool startup. The source must be trusted to honor its reviewed read-only semantics.
+
+Checks persist normalized compared JSON, SHA-256 fingerprints, cursors and event receipts. Whitespace/Unicode normalization and sorted object keys remove cosmetic changes; array order remains significant. Use `compared_path` to exclude request timestamps or rotating cursors. A missing pointer, malformed reply or failed call is an error, never an empty/unchanged result. Delta-only responses need a source adapter that returns a stable accumulated snapshot; cursor advancement alone does not prove nothing changed. For a text-only read tool, explicitly choose `result_format = "text"` and omit the JSON pointers; generated prose may vary, so prefer stable structured values.
+
+An unchanged check creates **zero outbox items** and makes no model call. A changed snapshot, cursor, outbox insert and success receipt commit together. Failures retain the last successful comparison/cursor. A restart-interrupted occurrence is not replayed before its next scheduled check. Overdue interval checks coalesce to one fresh observation; daily schedules skip DST gaps and use the first occurrence of a fold. Only one daemon may hold the home lease. Config changes require restart and establish a fresh baseline.
+
+With `draft = true`, a fresh native ACP session receives explicitly untrusted source data, no MCP servers or mind token, and `read_only` mode; every permission request is cancelled. Provider-hosted tools/computer must be disabled, verified through that runtime command's `config-inspect`. There is no source-controlled tool selection, message send or calendar mutation. Model-provider transmission still uses the owner's configured provider; assess that provider's data policy before enabling drafts. Drafts are private untrusted text, not approval or execution evidence.
+
+### Commitments and owner delivery
+
+`mind_commitment_save` / `mind_commitment_list` track title, counterparty, source evidence, due/check timestamps, status, blocking decision and notes. Closing a row preserves evidence. New rows are owner-private; a group must explicitly choose `audience_scope = "here"` to create its own separate row. Scopes cannot be widened or moved. Active commitments appear within the audience-filtered presence-brief budget; a due check is not completion proof or an autonomous follow-up send.
+
+The four new fixed mind tools change a session's cached tool prefix once. Deploy while idle and check long-session compaction/resume afterward. The profile does not silently change existing foreground Instance approval policy; read/draft confinement applies to the dedicated monitor path. There is no automatic commitment extraction or WorkIQ write action in this slice.
+
+`mind_outbox_emit` / `mind_outbox_list` are available only in owner-private foreground conversations. Stable keys deduplicate uncertain retries. They stage local `briefing`, `decision`, `interrupt` and quiet `fyi` items, **not external publications**. Decisions require concrete choices. Immediate decision/interrupt cards share the daily attention cap; quiet hours or an exhausted cap move them into the next briefing. Briefings are always scheduled. FYIs are inspectable quiet logs, never notifications. The cap reserves delivery slots at staging time, not proof of human attention.
+
+Sender exceptions match an operator-selected `sender_path` in a source reply; keyword exceptions are literal case-insensitive matches in compared source data. Either may bypass quiet hours/caps for an interrupt. They are empty by default and may be influenced by source content: enable narrowly and expect possible false positives. Models cannot supply the exception verdict. Exceptions grant notification priority only, never write authority.
+
+The outbox rechecks quiet hours at polling, coalesces a suspended laptop's backlog into bounded digests (20 items / 60 KB of previews maximum), and schedules overflow for the next briefing. Original rows remain accessible by id. Acknowledging a digest does not resolve its decisions. No adapter, push notification, Slack DM, Companion prompt or Tempo delivery is implicit; a paired experience must implement intake.
+
+The HTTP API binds only to `127.0.0.1:<server.mcp_port>`:
+
+| Request | Result |
+| --- | --- |
+| `GET /status` | Schema-1 update-provider status; no model/session creation. |
+| `GET /outbox?after=0&limit=50` | `{schema:1, items:[...], next_after:id|null}`; id-ordered pending/acked items. Limit is capped at 100. `include_quiet=true` includes FYIs. |
+| `GET /outbox/{id}` | `{item:...}` including the original behind a digest or a resolved card. |
+| `POST /outbox/{id}/ack` | `{item:...}`; an idempotent local delivery receipt, not reading/completion proof. |
+| `POST /outbox/{id}/resolve` | `{item:...}`; JSON `{"choice":"an exact listed option","notes":"optional"}`. First resolution wins; a conflicting retry fails. No external action is executed. |
+| `GET /control/monitors` | Source-free operational status (control token only). |
+
+Use `Authorization: Bearer TOKEN`: privately pair **`secrets/outbox-token`** with the experience; `control-token` also works but grants wider daemon administration and should not be shared. Tokens are generated at first daemon startup, live only in private files and can be rotated there. Never hand them to a runtime or store them in a URL. A consumer deduplicates by `(enrolled Vigil identity, item.id)`, preserves its own durable cursor, treats `body`/digest previews as untrusted display-only content, and notifies only when `notify = true`. Only `is_digest = true` identifies a generated digest; its typed `digest_items` contain original ids, kinds, titles, preview bodies, options, `preview_truncated` and `untrusted`. Ordinary body text that resembles JSON is not a digest. Refresh individual ids to observe changes after the new-item cursor has advanced. There is no cross-device delivery lease in this slice: designate one notification adapter or coordinate delivery in the experience.
+
+```sh
+vigil --home HOME monitors --json
+vigil --home HOME outbox
+vigil --home HOME outbox show --id 12
+vigil --home HOME outbox ack --id 12
+vigil --home HOME outbox resolve --id 12 --choice "Morning"
+vigil --home HOME self-status --json
+```
+
+`self-status` reports installed binary verification separately from the runtime's negotiated version and launch-file hash. On Linux it also hashes each running process's `/proc/<pid>/exe`; this measurement is null where unavailable (including macOS), and a wrapper process's hash is not its child's hash. A launch hash is **not** a live executable measurement after replacement. `active_turns` includes foreground, background and monitor activity; `safe_idle` also checks preparing background work and shutdown. An unreachable daemon reports unknown activity and `safe_idle = false`. Idle checks are advisory/non-atomic, **not** a drain/install/rollback protocol. There is no automatic update apply/rollback hook yet.
+
+Structured Turn Facts are an optional input supported before legacy prose readers. An Instance-marked text part can carry `_meta["io.github.bkrabach.agent-instance"].turn_facts` with `{version:1,surface,place,thread,audience,speaker,participants,is_owner_private}`. `speaker` and `participants` contain `{surface,handle,name?,is_agent?}`. Alternatively its text may be `[Turn facts]` / JSON / `[/Turn facts]`. The existing Instance `context: true` mark is required on that part. Unmarked user text and request-level metadata grant nothing; conflicting, duplicate or malformed facts fail closed. The trusted upstream Instance must strip these marks from user-supplied parts. This is a supported optional shape, **not a claim that current upstream hosts already emit it**.
 
 ### Host it in an Agent Instance
 
@@ -236,7 +328,7 @@ Logs are in `logs/` under the home: `vigil.log` for the daemon, `shim.log` for b
 
 ## Limits to know about
 
-- **Experiences decide when the agent may speak.** No Constellation experience lets an agent post on its own. Vigil reaches a quiet conversation by chaining its connector's follow-up tool where one exists: Slack's, and the game's in the connector versions that have it (at most an hour per hop, each hop free of model calls). The game connector removed its tool in its PR 162, so in the game a held thought now comes up on the next message there, and `vigil status` shows what is waiting. In other places a held thought is delivered the next time that person speaks to the agent.
+- **Experiences decide when the agent may speak.** The private polling outbox does not inject messages into live conversations. Existing connector follow-up tools and next-contact delivery continue unchanged; an experience must explicitly pair an intake adapter to present proactive owner items.
 - **Practice stays in practice.** List test workspaces and scratch worlds under `mind.rehearsal_places` (place-key and account prefixes, for example `["slack:T0TEST", "minecraft:scratch"]`). What the agent learns there never surfaces in other places, is not consolidated into lasting notes, and people met only there are strangers elsewhere. The owner can still look it up by asking in private.
 - **Shared memory needs someone in common.** A shared-space memory surfaces in another place only when a person present was part of it, which across surfaces requires their accounts to be linked. `mind.cross_space = "hints"` or `"strict"` narrows this.
 - **Session options.** Per-turn effort selection applies to runtimes that expose a `thought_level` session option, which the native engine does.

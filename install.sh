@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Install Vigil for one agent, as the OS user who owns that agent. Never as root.
 #
-# Creates a private home with its own Python environment and runtime, and a systemd
-# user service that keeps the daemon awake. The checkout is not needed afterwards.
+# Creates a private home, Python environment and runtime, plus a systemd user
+# service (Linux) or LaunchAgent (macOS). The checkout is not needed afterwards.
 set -euo pipefail
 umask 077
 
@@ -10,13 +10,22 @@ SOURCE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 NAME=""
 VIGIL_HOME=""
 OWNER_NAME=$(id -un)
-TIMEZONE=$(cat /etc/timezone 2>/dev/null || echo UTC)
+OS=$(uname -s)
+if [[ $OS == Darwin ]]; then
+  TZ_LINK=$(readlink /etc/localtime 2>/dev/null || true)
+  TIMEZONE=${TZ_LINK#*/zoneinfo/}
+  [[ -n $TIMEZONE && $TIMEZONE != "$TZ_LINK" ]] || TIMEZONE=UTC
+else
+  TIMEZONE=$(cat /etc/timezone 2>/dev/null || echo UTC)
+fi
 WORKSPACE=""
 PORT=47821
 IDENTITIES=()
 RUNTIME_BINARY=""
 ALLOW_UNPINNED=0
 SERVICE=1
+DRY_RUN=0
+PROFILE=""
 
 usage() {
   cat <<'USAGE'
@@ -35,6 +44,9 @@ Install Vigil for one agent.
   --runtime-binary PATH   Install this agent-runtime instead of downloading the pinned one.
   --allow-unpinned        Accept a runtime binary that is not the pinned release.
   --no-service            Do not install or start the user service.
+  --profile personal-assistant  Strict privacy and a conservative attention budget.
+  --dry-run               Print the service plan without writing or downloading.
+  --platform OS           Preview Darwin or Linux (only with --dry-run).
 USAGE
 }
 
@@ -50,15 +62,37 @@ while (($#)); do
     --runtime-binary) RUNTIME_BINARY=$2; shift 2 ;;
     --allow-unpinned) ALLOW_UNPINNED=1; shift ;;
     --no-service) SERVICE=0; shift ;;
+    --profile) PROFILE=$2; shift 2 ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    --platform) PREVIEW_OS=$2; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
 
 [[ -n $NAME ]] || { usage >&2; exit 2; }
-[[ $(id -u) -ne 0 ]] || { echo "Run as the agent's owner, not root." >&2; exit 1; }
-SLUG=$(printf '%s' "$NAME" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9' '-' | sed 's/-\+/-/g; s/^-//; s/-$//')
+if [[ -n ${PREVIEW_OS:-} ]]; then
+  ((DRY_RUN)) || { echo "--platform requires --dry-run" >&2; exit 2; }
+  OS=$PREVIEW_OS
+fi
+[[ $OS == Darwin || $OS == Linux ]] || { echo "Unsupported OS: $OS" >&2; exit 2; }
+[[ -z $PROFILE || $PROFILE == personal-assistant ]] || { echo "Unknown profile: $PROFILE" >&2; exit 2; }
+SLUG=$(printf '%s' "$NAME" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9' '-' | sed -E 's/-+/-/g; s/^-//; s/-$//')
+[[ -n $SLUG ]] || { echo "Name must contain letters or digits" >&2; exit 2; }
 VIGIL_HOME=${VIGIL_HOME:-$HOME/.local/share/vigil/$SLUG}
+[[ $VIGIL_HOME == /* ]] || VIGIL_HOME="$PWD/$VIGIL_HOME"
+if ((DRY_RUN)); then
+  if ((!SERVICE)); then
+    printf 'No user service: run "%s/venv/bin/vigil" --home "%s" serve after configuring the engine.\\n' "$VIGIL_HOME" "$VIGIL_HOME"
+  elif [[ $OS == Darwin ]]; then
+    PYTHONPATH="$SOURCE/src" python3 -m vigil.installation --home "$VIGIL_HOME" --slug "$SLUG"
+    printf '\n# launchctl bootstrap gui/%s "%s/Library/LaunchAgents/io.vigil.%s.plist"\n# launchctl kickstart -k gui/%s/io.vigil.%s\n' "$(id -u)" "$HOME" "$SLUG" "$(id -u)" "$SLUG"
+  else
+    printf 'systemd --user: vigil-%s.service\nKillMode=mixed\nUMask=0077\nTimeoutStopSec=75\n' "$SLUG"
+  fi
+  exit 0
+fi
+[[ $(id -u) -ne 0 ]] || { echo "Run as the agent's owner, not root." >&2; exit 1; }
 mkdir -p "$VIGIL_HOME"
 chmod 700 "$VIGIL_HOME"
 
@@ -74,6 +108,7 @@ VIGIL="$VIGIL_HOME/venv/bin/vigil"
 if [[ ! -f $VIGIL_HOME/vigil.toml ]]; then
   init=(--name "$NAME" --owner-name "$OWNER_NAME" --os-user "$(id -un)" --timezone "$TIMEZONE" --mcp-port "$PORT")
   [[ -z $WORKSPACE ]] || init+=(--workspace "$WORKSPACE")
+  [[ -z $PROFILE ]] || init+=(--profile "$PROFILE")
   "$VIGIL" --home "$VIGIL_HOME" init "${init[@]}" "${IDENTITIES[@]}"
 fi
 
@@ -83,7 +118,20 @@ engine=(engine install)
 "$VIGIL" --home "$VIGIL_HOME" "${engine[@]}"
 
 UNIT="vigil-$SLUG.service"
-if ((SERVICE)); then
+START="systemctl --user start $UNIT"
+SERVICE_STATE="not installed (--no-service)"
+if [[ $OS == Darwin ]]; then
+  UNIT="io.vigil.$SLUG"
+  PLIST="$HOME/Library/LaunchAgents/$UNIT.plist"
+  START="launchctl bootstrap gui/$(id -u) \"$PLIST\""
+  if ((SERVICE)); then
+    mkdir -p "$HOME/Library/LaunchAgents" "$VIGIL_HOME/logs"
+    chmod 700 "$VIGIL_HOME/logs"
+    "$VIGIL_HOME/venv/bin/python" -m vigil.installation --home "$VIGIL_HOME" --slug "$SLUG" > "$PLIST"
+    chmod 600 "$PLIST"
+    SERVICE_STATE="written; bootstrap after configuring the engine"
+  fi
+elif ((SERVICE)); then
   mkdir -p "$HOME/.config/systemd/user"
   cat > "$HOME/.config/systemd/user/$UNIT" <<EOF
 [Unit]
@@ -106,17 +154,24 @@ WantedBy=default.target
 EOF
   systemctl --user daemon-reload
   systemctl --user enable "$UNIT" >/dev/null
+  SERVICE_STATE="enabled; start after configuring the engine"
+fi
+if ((!SERVICE)); then
+  START="\"$VIGIL\" --home \"$VIGIL_HOME\" serve"
 fi
 
 cat <<EOF
 
 Vigil is installed for $NAME.
   home:     $VIGIL_HOME
-  service:  $UNIT (enabled; start it after the engine is configured)
+  service:  $UNIT ($SERVICE_STATE)
 
 Next:
   1. Store the model credential:   $VIGIL --home "$VIGIL_HOME" secret model-key --from-env ANTHROPIC_API_KEY
   2. Choose provider and model:    $VIGIL --home "$VIGIL_HOME" engine init -- --provider anthropic --model claude-opus-5-5 --key-env AGENT_MODEL_API_KEY --reasoning-effort medium
-  3. Start:                        systemctl --user start $UNIT
+  3. Start:                        $START
   4. Point the Agent Instance at:  command "$VIGIL", args ["acp", "--home", "$VIGIL_HOME"]
 EOF
+if [[ $OS == Darwin ]] && ((SERVICE)); then
+  printf '  Already bootstrapped? Wait for idle first, then: launchctl kickstart -k gui/%s/%s\n' "$(id -u)" "$UNIT"
+fi

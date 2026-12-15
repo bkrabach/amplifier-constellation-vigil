@@ -206,6 +206,9 @@ class Config:
 
     # ---- mind ----------------------------------------------------------------------
     def mind(self, key: str, default: Any) -> Any:
+        if self.get("mind.profile") == "personal_assistant":
+            defaults = {"cross_space": "strict", "brief_max_chars": 2800}
+            default = defaults.get(key, default)
         return self.get(f"mind.{key}", default)
 
 

@@ -85,6 +85,8 @@ class Scene:
     #: Filled in by the mind once identities are resolved to people.
     actor_person: str | None = None
     people: dict[str, str] = field(default_factory=dict)
+    #: Structured Instance facts are final, including a restrictive audience.
+    audience_attested: bool = False
 
     def to_json(self) -> dict[str, Any]:
         return asdict(self)
@@ -112,8 +114,66 @@ def _is_instance_block(block: dict[str, Any], text: str) -> bool:
     it never names the agent or says who is listening. Every released Instance (0.11
     and later) marks its parts, and one that did not would leave the audience at its
     most restrictive, never at the owner's."""
-    meta = (block.get("_meta") or {}).get(INSTANCE_META) or {}
-    return meta.get("context") is True
+    meta = block.get("_meta")
+    mark = meta.get(INSTANCE_META) if isinstance(meta, dict) else None
+    return isinstance(mark, dict) and mark.get("context") is True
+
+
+def _turn_facts(session: str, blocks: list[dict[str, Any]]) -> Scene | None:
+    """Version-1 orientation, attested by an Instance-owned part, never prompt prose.
+
+    Wire shape: _meta[INSTANCE_META] = {context:true, turn_facts:{version:1,...}}.
+    A trusted text part may instead contain [Turn facts]\\n{...}\\n[/Turn facts].
+    Adapters must have their Instance strip client-supplied marks before attestation;
+    as with legacy orientation, this is a trusted ACP-client boundary, not a signature.
+    Malformed or duplicate facts fail closed instead of falling back to owner prose.
+    """
+    candidates = []
+    words = []
+    for block, text in _texts(blocks):
+        if not _is_instance_block(block, text):
+            words.append(text)
+            continue
+        mark = block["_meta"][INSTANCE_META]
+        if "turn_facts" in mark:
+            candidates.append(mark["turn_facts"])
+        elif text.startswith("[Turn facts]"):
+            try:
+                if not text.startswith("[Turn facts]\n") or not text.endswith("\n[/Turn facts]"):
+                    raise ValueError("Malformed Turn Facts wrapper")
+                candidates.append(json.loads(text.removeprefix("[Turn facts]\n").removesuffix("\n[/Turn facts]")))
+            except ValueError:
+                candidates.append(None)
+    if not candidates:
+        return None
+    scene = Scene(session=session, place=f"session:{session}", heard="\n\n".join(words)[:6000])
+    if len(candidates) != 1 or not isinstance(candidates[0], dict):
+        return scene
+    data = candidates[0]
+    if type(data.get("version")) is not int or data["version"] != 1 or not all(isinstance(data.get(k), str) and data[k] for k in ("surface", "place")):
+        return scene
+    if data.get("audience") not in ("owner", "dm", "group", "unknown") or not isinstance(data.get("is_owner_private"), bool):
+        return scene
+    # A conflicting declaration never widens the audience.
+    owner = data["is_owner_private"] is True and data["audience"] == "owner"
+    audience = "owner" if owner else ("group" if data["audience"] == "owner" else data["audience"])
+
+    def who(value: Any) -> Who | None:
+        if not isinstance(value, dict) or not isinstance(value.get("handle"), str) or not value["handle"]:
+            return None
+        return Who(str(value.get("surface") or data["surface"]), value["handle"],
+                   str(value.get("name") or ""), value.get("is_agent") is True)
+
+    scene.surface, scene.place = data["surface"], data["place"]
+    scene.place_label, scene.thread = str(data.get("place_label") or scene.place), str(data.get("thread") or "")
+    scene.audience, scene.actor = audience, who(data.get("speaker"))
+    scene.audience_attested = True
+    participants = data.get("participants")
+    if isinstance(participants, list):
+        scene.participants = [person for entry in participants[:128] if (person := who(entry))]
+    # Binding supplies owner attribution when the structured facts omit a speaker.
+    scene.binding = {"owner": owner, "conversation_id": scene.place, "provider_id": scene.surface}
+    return scene
 
 
 def _json_tail(text: str, start: int) -> Any:
@@ -531,6 +591,9 @@ def read(session: str, blocks: list[dict[str, Any]], meta: dict[str, Any] | None
     meta = meta or {}
     user_texts: list[str] = []
     try:
+        structured = _turn_facts(session, blocks or [])
+        if structured is not None:
+            return structured
         for block, text in _texts(blocks or []):
             if _is_instance_block(block, text):
                 _instance(scene, text)

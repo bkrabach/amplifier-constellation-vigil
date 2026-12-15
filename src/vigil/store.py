@@ -68,6 +68,27 @@ CREATE TABLE IF NOT EXISTS tasks(
 CREATE TABLE IF NOT EXISTS decisions(
   id INTEGER PRIMARY KEY, ts REAL NOT NULL, purpose TEXT, backend TEXT, ms INTEGER,
   ok INTEGER, answers TEXT, error TEXT);
+
+-- Private proactive state. Credentials and source descriptors never enter these rows.
+CREATE TABLE IF NOT EXISTS monitors(
+  id TEXT PRIMARY KEY, config_hash TEXT NOT NULL, next_run REAL NOT NULL,
+  state TEXT NOT NULL DEFAULT 'idle', last_checked REAL, last_fingerprint TEXT,
+  last_compared_json TEXT, cursor TEXT, last_error TEXT);
+CREATE TABLE IF NOT EXISTS commitments(
+  id INTEGER PRIMARY KEY, created REAL NOT NULL, updated REAL NOT NULL,
+  title TEXT NOT NULL, counterparty TEXT NOT NULL DEFAULT '', source_ref TEXT NOT NULL DEFAULT '',
+  due_at REAL, next_check_at REAL, status TEXT NOT NULL DEFAULT 'open',
+  blocking_decision TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '',
+  audience_scope TEXT NOT NULL DEFAULT 'owner');
+CREATE INDEX IF NOT EXISTS commitments_due ON commitments(status, due_at);
+CREATE TABLE IF NOT EXISTS outbox(
+  id INTEGER PRIMARY KEY, created REAL NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL,
+  body TEXT NOT NULL, options_json TEXT NOT NULL DEFAULT '[]', state TEXT NOT NULL,
+  available_at REAL NOT NULL, dedup TEXT UNIQUE, digest_id INTEGER, acked_at REAL,
+  resolved_at REAL, resolution_json TEXT, interrupt_day TEXT, counts_interrupt INTEGER DEFAULT 0,
+  untrusted INTEGER NOT NULL DEFAULT 0, exception INTEGER NOT NULL DEFAULT 0,
+  is_digest INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS outbox_state ON outbox(state, available_at);
 """
 
 
