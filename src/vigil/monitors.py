@@ -82,6 +82,8 @@ def definitions(config) -> list[dict]:
             raise ValueError("Monitor arguments must be an object.")
         if item.get("result_format", "json") not in ("json", "text"):
             raise ValueError("Monitor result_format must be json or text.")
+        if "untrusted" in item and item["untrusted"] is not True:
+            raise ValueError("External monitor content is always untrusted.")
     return definitions
 
 
@@ -118,12 +120,19 @@ class Monitors:
             raise ValueError("Missing private HTTP MCP source enrollment.")
         if item["tool"] not in descriptor.get("read_only_tools", []):
             raise ValueError("Tool has no operator read-only grant.")
+        if descriptor.get("bearer_secret"):
+            credential = self.config.secret(descriptor["bearer_secret"])
+            if not credential:
+                raise ValueError("Missing private source credential.")
+            descriptor["headers"] = [*descriptor.get("headers", []),
+                                     {"name": "Authorization", "value": "Bearer " + credential}]
         # The exact URL and headers are read only from secrets/, never logged or stored.
         post = await _open(self.daemon.mind.http, descriptor, 60, max_bytes=512 * 1024)
         offered = await post({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
         tools = ((offered or {}).get("result") or {}).get("tools", [])
         tool = next((t for t in tools if isinstance(t, dict) and t.get("name") == item["tool"]), None)
-        if not tool or (tool.get("annotations") or {}).get("readOnlyHint") is not True:
+        annotations = (tool or {}).get("annotations") or {}
+        if not tool or annotations.get("readOnlyHint") is not True or annotations.get("destructiveHint") is True:
             raise ValueError("Enrolled source did not affirm its tool is read-only.")
         arguments = dict(item.get("arguments", {}))
         if item.get("cursor_argument") and cursor is not None:
@@ -259,6 +268,12 @@ class Monitors:
             for item in self.items:
                 row = self.store.one("SELECT next_run FROM monitors WHERE id=?", (item["id"],))
                 if item.get("enabled", True) is not False and row and row["next_run"] <= now():
-                    async with asyncio.timeout(180):
-                        await self.run_one(item)
+                    try:
+                        async with asyncio.timeout(180):
+                            await self.run_one(item)
+                    except TimeoutError:
+                        # run_one's cancellation handler releases active state and
+                        # preserves the last snapshot. A slow source must not starve
+                        # the other monitors or kill the scheduler's sweep.
+                        continue
             self.outbox.flush()

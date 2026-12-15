@@ -94,13 +94,28 @@ def cmd_init(args: argparse.Namespace) -> None:
             sys.exit(f"--identity takes surface=handle, got {item}")
         identities.append(f"{{ surface = {_q(surface)}, handle = {_q(handle)} }}")
     workspace = args.workspace or "${VIGIL_HOME}/workspace"
+    workiq_url = getattr(args, "workiq_url", None)
+    workiq_text, descriptor = "", None
+    if workiq_url:
+        from .workiq import preset
+        if getattr(args, "profile", None) != "personal-assistant":
+            sys.exit("--workiq-url requires --profile personal-assistant.")
+        try:
+            workiq_text, descriptor = preset(workiq_url)
+        except ValueError as error:
+            sys.exit(str(error))
     target.write_text(TEMPLATE.format(
-        name=_q(args.name), timezone=_q(args.timezone), workspace=_q(workspace), owner_name=_q(args.owner_name),
+        name=_q(args.name), timezone=_q(args.timezone or ("America/Los_Angeles" if workiq_url else "UTC")),
+        workspace=_q(workspace), owner_name=_q(args.owner_name),
         os_user=_q(args.os_user), identities=", ".join(identities), port=args.mcp_port))
     if getattr(args, "profile", None) == "personal-assistant":
         text = target.read_text().replace("[mind]\n", '[mind]\nprofile = "personal_assistant"\ncross_space = "strict"\n')
         text += '\n[attention_budget]\nquiet_hours_start = "20:00"\nquiet_hours_end = "08:00"\nmax_interrupts_per_day = 3\nbriefing_times = ["08:00", "16:00"]\nexception_senders = []\nexception_keywords = []\n'
         target.write_text(text)
+    if descriptor:
+        from .config import Config
+        target.write_text(target.read_text() + workiq_text)
+        Config.load(home).write_secret("workiq-source", json.dumps(descriptor))
     os.chmod(target, 0o600)
     print(f"Created {target}")
 
@@ -416,12 +431,13 @@ def main() -> None:
     p.add_argument("--name", required=True)
     p.add_argument("--owner-name", required=True)
     p.add_argument("--os-user", default=os.environ.get("USER", ""))
-    p.add_argument("--timezone", default="UTC")
+    p.add_argument("--timezone")
     p.add_argument("--workspace")
     p.add_argument("--mcp-port", type=int, default=47821)
     p.add_argument("--identity", action="append", help="surface=handle, repeatable")
     p.add_argument("--force", action="store_true")
     p.add_argument("--profile", choices=["personal-assistant"])
+    p.add_argument("--workiq-url", help="enroll the read-only WorkIQ starter (personal-assistant profile)")
     p.set_defaults(func=cmd_init)
 
     p = sub.add_parser("secret", help="store a named secret from stdin, a file or an environment variable")

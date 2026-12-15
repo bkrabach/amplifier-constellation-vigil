@@ -160,6 +160,17 @@ class Store:
         cutoff = now() - keep_days * 86400
         self.run("DELETE FROM events WHERE ts<? AND status!='running'", (cutoff,))
         self.run("DELETE FROM decisions WHERE ts<?", (cutoff,))
+        # Retain unresolved decisions and undelivered items. Keep the highest id
+        # as a watermark: INTEGER PRIMARY KEY must never reuse a delivery cursor.
+        # Today's budget receipts cannot be pruned even with keep_days=0.
+        outbox_cutoff = min(cutoff, now() - 2 * 86400)
+        self.run("DELETE FROM outbox WHERE created<? AND id<(SELECT max(id) FROM outbox) "
+                 "AND (state='resolved' OR (state='acked' AND kind!='decision') "
+                 "OR (state='digested' AND acked_at IS NOT NULL AND kind!='decision')) "
+                 "AND (digest_id IS NULL OR digest_id NOT IN (SELECT id FROM outbox WHERE is_digest=1)) "
+                 "AND id NOT IN (SELECT digest_id FROM outbox WHERE digest_id IS NOT NULL "
+                 "AND state NOT IN ('acked','resolved') "
+                 "AND NOT (state='digested' AND acked_at IS NOT NULL AND kind!='decision'))", (outbox_cutoff,))
 
     # ---- sessions ------------------------------------------------------------------
     def session_touch(self, sid: str, **fields: Any) -> None:

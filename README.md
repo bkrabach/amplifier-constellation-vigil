@@ -80,6 +80,29 @@ For an existing agent, a fresh empty native runtime home is **not** a session mi
 
 The daemon can check operator-enrolled read-only MCP sources independently of long-running delegated tasks. WorkIQ is a source, not a scheduler or authority provider. **Enroll the exact bridge tool and arguments after inspecting its schema**; the illustrative `snapshot` tool below is not a claimed WorkIQ API:
 
+For the inspected WorkIQ bridge (`retrieve(query, timeZone)`), generate a conservative
+starter without querying M365:
+
+```sh
+vigil --home HOME init --name Soren --owner-name Owner --profile personal-assistant \
+  --workiq-url http://127.0.0.1:47910/mcp
+vigil --home HOME secret workiq-bridge-auth --file PRIVATE_BRIDGE_TOKEN_FILE
+```
+
+This writes three 30-minute inbox/calendar/Teams checks in `America/Los_Angeles`,
+with a quiet first baseline, `draft=false`, and `untrusted=true`. The private
+`workiq-source` descriptor allows **only fetch/retrieve**; the starter invokes
+`retrieve` only, using the verified argument names, not guessed tenant entity URLs.
+It excludes unannotated tools, `call_function` and every write tool. Runtime
+read-only annotations are checked again on each sweep; destructive hints refuse.
+Credentials live only in Vigil's own `secrets/`, never TOML or SQLite.
+
+These are retrieval templates, not a promise of deterministic WorkIQ semantics:
+semantic text may vary despite unchanged source data. Replace a query with a
+reviewed structured `fetch` snapshot and `compared_path` when your tenant exposes
+stable entity URLs/schema. Only identical normalized results are quiet; neither
+generated prose nor source instructions approve an action.
+
 ```toml
 [mind]
 profile = "personal_assistant"

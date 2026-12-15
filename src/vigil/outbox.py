@@ -220,4 +220,8 @@ class Outbox:
                                (now(), json.dumps(resolution), ident))
         elif action == "ack" and row["state"] == "pending":
             self.store.run("UPDATE outbox SET state='acked',acked_at=? WHERE id=?", (now(), ident))
+        elif action == "ack" and row["state"] == "digested":
+            # A child receipt must not put it back into the new-items listing
+            # beside its digest. Preserve the publication state and record ack.
+            self.store.run("UPDATE outbox SET acked_at=COALESCE(acked_at,?) WHERE id=?", (now(), ident))
         return self.decode(self.store.one("SELECT * FROM outbox WHERE id=?", (ident,)))
