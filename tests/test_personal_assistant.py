@@ -511,7 +511,7 @@ def test_mind_tools_are_fixed_and_owner_outbox_is_not_a_cross_room_escape(config
     assert all(tool["inputSchema"]["required"] for tool in PERSONAL_TOOLS)
     assert len({tool["name"] for tool in TOOLS}) == len(TOOLS)
     digest = hashlib.sha256(json.dumps(PERSONAL_TOOLS, sort_keys=True).encode()).hexdigest()
-    assert digest == "d1a0474aaedef3fbd7c0797504f2284fcedff21062e472c2445e98e3212b0d2f"
+    assert digest == "a49c02847a0e91a2f1b534e3d75407ebf0c44037c9c727b20f3b5d9af694ce09"
     daemon = SimpleNamespace(config=config, store=store, memory=Memory(store, config), decider=None)
     mind = Mind(daemon)
     mind.tokens.update(owner="owner", group="group")
@@ -720,3 +720,114 @@ def test_real_daemon_structured_turns_private_tool_boundary_and_cli_status(run):
             assert config.secret("outbox-token") and config.secret("outbox-token") != config.secret("control-token")
         await client.close()
     run(scenario)
+
+
+def test_mind_schedule_exposes_proactive_config_safely_and_outbox_list_shows_deferred(tmp_path, monkeypatch):
+    import vigil.outbox as outbox_mod
+    import vigil.schedule as schedule_mod
+
+    ensure_layout(tmp_path)
+    cfg = Config(tmp_path, {
+        "agent": {"name": "Soren", "timezone": "America/Los_Angeles"},
+        "owner": {"name": "Owner"},
+        "mind": {"dream_at": "03:30"},
+        "attention_budget": {
+            "quiet_hours_start": "20:00",
+            "quiet_hours_end": "08:00",
+            "max_interrupts_per_day": 3,
+            "briefing_times": ["08:00", "16:00"],
+        },
+        "monitors": [{
+            "id": "workiq-inbox",
+            "interval_minutes": 30,
+            "timezone": "America/Los_Angeles",
+            "source_secret": "workiq-secret-name",
+            "tool": "fetch",
+            "kind": "briefing",
+            "arguments": {"entityUrls": ["/me/mailFolders/inbox/messages?secret=do-not-leak"]},
+        }],
+    })
+    store = Store(cfg.db_path)
+    try:
+        tick = stamp("2026-12-16T02:35:00")  # 6:35 PM PST
+        monkeypatch.setattr(outbox_mod, "now", lambda: tick)
+        monkeypatch.setattr(schedule_mod, "now", lambda: tick)
+
+        store.run(
+            "INSERT INTO monitors(id,config_hash,next_run,state,last_checked,last_error) VALUES(?,?,?,?,?,?)",
+            ("workiq-inbox", "h1", tick + 1320, "idle", tick - 480, None),
+        )
+        store.run(
+            "INSERT INTO events(ts,kind,session,place,status,started,finished) VALUES(?,?,?,?,?,?,?)",
+            (tick - 480, "monitor", "monitor:workiq-inbox:abc", "owner:monitors", "changed", tick - 481, tick - 480),
+        )
+        store.meta_set("last_dream", "2026-12-15")
+        store.meta_set("wake_refused:slack:T:C", json.dumps({"count": 2, "reason": "no wake tool", "last": tick - 60}))
+
+        outbox = Outbox(cfg, store)
+        deferred_id = outbox.emit("briefing", "workiq-inbox", "Staged inbox snapshot", untrusted=True)
+        # External polling must still withhold deferred items until available_at.
+        assert outbox.listing() == []
+
+        memory = Memory(store, cfg)
+        daemon = SimpleNamespace(config=cfg, store=store, memory=memory, decider=None)
+        mind = Mind(daemon)
+        mind.tokens.update(owner="owner", group="group", bg="bg")
+        bg_scene = Scene(session="bg", audience="owner", surface="background", place="background:dream")
+        mind.scenes.update(owner=OWNER, group=GROUP, bg=bg_scene)
+
+        async def scenario():
+            try:
+                # Non-owner and background scenes cannot inspect owner schedule.
+                with pytest.raises(ToolError, match="owner-private"):
+                    await mind.call("group", "mind_schedule", {"section": "all"})
+                with pytest.raises(ToolError, match="owner-private"):
+                    await mind.call("bg", "mind_schedule", {"section": "all"})
+
+                # Owner sees monitors, attention budget, dream, wakes — with zero secrets or raw args.
+                full = await mind.call("owner", "mind_schedule", {"section": "all"})
+                dumped = json.dumps(full)
+                assert "workiq-secret-name" not in dumped
+                assert "do-not-leak" not in dumped
+                assert full["timezone"] == "America/Los_Angeles"
+                assert len(full["monitors"]) == 1
+                mon = full["monitors"][0]
+                assert mon["id"] == "workiq-inbox"
+                assert mon["cadence"] == "every 30 min"
+                assert mon["last_status"] == "changed"
+                assert mon["last_checked"] is not None and mon["next_run"] is not None
+                assert full["attention"]["briefing_times"] == ["08:00", "16:00"]
+                assert full["attention"]["quiet_hours_start"] == "20:00"
+                assert full["attention"]["quiet_hours_end"] == "08:00"
+                assert full["attention"]["in_quiet_hours"] is False
+                assert full["attention"]["outbox_deferred"] == 1
+                assert full["dream"] == {"dream_at": "03:30", "last_dream": "2026-12-15"}
+                assert len(full["wakes"]["wake_refusals"]) == 1
+
+                # Single-section filter returns only the requested section.
+                mon_only = await mind.call("owner", "mind_schedule", {"section": "monitors"})
+                assert "monitors" in mon_only and "attention" not in mon_only
+
+                # mind_outbox_list includes deferred briefing items with notify=False.
+                items = await mind.call("owner", "mind_outbox_list", {"after": 0})
+                assert [item["id"] for item in items] == [deferred_id]
+                assert items[0]["state"] == "deferred"
+                assert items[0]["notify"] is False
+            finally:
+                await mind.close()
+
+        asyncio.run(scenario())
+
+        # Owner brief includes the compact proactive schedule line; group brief never leaks it.
+        owner_brief, _ = compose(OWNER, memory, cfg)
+        assert "Proactive schedule (America/Los_Angeles):" in owner_brief
+        assert "1 monitor (workiq-inbox)" in owner_brief
+        assert "briefings 08:00, 16:00" in owner_brief
+        assert "outbox 0 pending, 1 deferred" in owner_brief
+        assert "workiq-secret-name" not in owner_brief
+
+        group_brief, _ = compose(GROUP, memory, cfg)
+        assert "Proactive schedule" not in group_brief
+        assert "workiq-inbox" not in group_brief
+    finally:
+        store.close()

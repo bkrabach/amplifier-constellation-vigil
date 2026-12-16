@@ -35,9 +35,22 @@ TOOLS = [
     },
     {
         "name": "mind_outbox_list",
-        "description": "Only in an owner-private conversation: inspect pending or acknowledged owner-outbox items. An acknowledgement is not a resolved decision.",
+        "description": "Only in an owner-private conversation: inspect pending, acknowledged, and deferred (briefing/quiet-held) owner-outbox items with their available_at time. An acknowledgement is not a resolved decision.",
         "inputSchema": {"type": "object", "properties": {"after": {"type": "integer", "minimum": 0}},
                         "required": ["after"], "additionalProperties": False},
+        "annotations": {"readOnlyHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "mind_schedule",
+        "description": "Only in an owner-private conversation: inspect your Vigil daemon's proactive schedule and status — configured source monitors (cadence, last check, next run, last status/error), attention budget (quiet hours, briefing times, daily interrupt cap/usage), nightly memory consolidation (dream_at), staged outbox counts, and wake refusals. Read-only; never exposes secrets.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "section": {"type": "string", "enum": ["all", "monitors", "attention", "dream", "wakes"]},
+            },
+            "required": ["section"],
+            "additionalProperties": False,
+        },
         "annotations": {"readOnlyHint": True, "openWorldHint": False},
     },
 ]

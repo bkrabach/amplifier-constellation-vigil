@@ -30,7 +30,7 @@ from .memory import OWNER_WORK_CHARS, Memory, audience_fits, clip, owner_work_se
 from .store import now
 from .surfaces import Scene
 from .personal_tools import TOOLS as PERSONAL_TOOLS
-from . import commitments
+from . import commitments, schedule
 from .outbox import Outbox
 
 log = logging.getLogger("vigil.mind")
@@ -1231,12 +1231,19 @@ class Mind:
             return commitments.save(self.store, scene, values)
         if name == "mind_commitment_list":
             return commitments.listing(self.store, scene, active=args.get("show") != "all")
+        if name == "mind_schedule":
+            if scene.audience != "owner" or scene.surface == "background":
+                raise ToolError("The owner schedule is available only in an owner-private conversation.")
+            section = str(args.get("section") or "all")
+            if section not in schedule.SECTIONS:
+                raise ToolError(f"section must be one of: {', '.join(schedule.SECTIONS)}.")
+            return schedule.snapshot(self.config, self.store, section=section)
         if name.startswith("mind_outbox_"):
             if scene.audience != "owner" or scene.surface == "background":
                 raise ToolError("The owner outbox is available only in an owner-private conversation.")
             outbox = Outbox(self.config, self.store)
             if name == "mind_outbox_list":
-                return outbox.listing(after=max(0, int(args.get("after", 0))), include_quiet=True)
+                return outbox.listing(after=max(0, int(args.get("after", 0))), include_quiet=True, include_deferred=True)
             if name == "mind_outbox_emit":
                 if set(args) - {"key", "kind", "title", "body", "options"}:
                     raise ToolError("Outbox policy overrides are not tool arguments.")
