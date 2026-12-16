@@ -196,6 +196,23 @@ def cmd_proactive(args: argparse.Namespace) -> None:
     print(json.dumps(result, indent=2))
 
 
+def cmd_handoffs(args: argparse.Namespace) -> None:
+    path = "/control/handoffs"
+    if args.action != "list":
+        path += f"/{args.id}"
+    if args.action in ("approve", "cancel"):
+        result = _control(args, path + f"/{args.action}", "POST", {})
+        item = result["handoff"]
+        print(f"Handoff #{item['id']}: {item['state']}")
+    else:
+        result = _control(args, path)
+        if args.json or args.action == "show":
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+        else:
+            for item in result["handoffs"]:
+                print(f"#{item['id']} [{item['state']}] {item['direction']} -> {item['target_space']}: {item['title']}")
+
+
 def cmd_self_status(args: argparse.Namespace) -> None:
     """No model calls, session creation, provider traffic, or daemon startup."""
     import platform
@@ -472,6 +489,16 @@ def main() -> None:
     p = sub.add_parser("monitors", help="scheduled source-check status (no source contents or credentials)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_proactive)
+
+    p = sub.add_parser("handoffs", help="preview and decide explicit personal/team handoff snapshots")
+    actions = p.add_subparsers(dest="action", required=True)
+    for action in ("list", "show", "approve", "cancel"):
+        command = actions.add_parser(action)
+        if action != "list":
+            command.add_argument("id", type=int)
+        if action in ("list", "show"):
+            command.add_argument("--json", action="store_true")
+        command.set_defaults(func=cmd_handoffs)
 
     p = sub.add_parser("outbox", help="inspect, acknowledge, or resolve owner delivery items")
     p.add_argument("action", nargs="?", choices=["list", "show", "ack", "resolve"], default="list")

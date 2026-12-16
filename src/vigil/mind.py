@@ -29,7 +29,7 @@ from .mcp import ToolError, call_tool, list_tools
 from .memory import OWNER_WORK_CHARS, Memory, audience_fits, clip, owner_work_seen
 from .store import now
 from .surfaces import Scene
-from .personal_tools import TOOLS as PERSONAL_TOOLS
+from .personal_tools import TOOLS as PERSONAL_TOOLS, call_handoff
 from . import commitments, schedule
 from .outbox import Outbox
 
@@ -123,7 +123,7 @@ _MIND_PARAMS = {tool["name"]: set((tool.get("inputSchema") or {}).get("propertie
 #: (one runtime titles a call `mind_note(subject: ...)`). A title is display text and
 #: can contain what the model wrote, so a title that merely starts with a tool name is
 #: not enough: `mind_note; curl ...` is a shell command.
-_TOOL_TITLE = re.compile(r"(?:mcp__(?P<a>[A-Za-z0-9-]+)__|(?P<b>[A-Za-z0-9-]+)[./:])?(?P<tool>mind_[a-z_]+)(?P<args>\(.*\))?", re.S)
+_TOOL_TITLE = re.compile(r"(?:mcp__(?P<a>[A-Za-z0-9-]+)__|(?P<b>[A-Za-z0-9-]+)[./:])?(?P<tool>(?:mind_|handoff_)[a-z_]+)(?P<args>\(.*\))?", re.S)
 #: What kind of action a runtime says a call is. Its harness sets this, not the model.
 #: An MCP tool is "other" (or unlabelled); a shell command, an edit or a fetch never is.
 _MCP_KINDS = (None, "", "other")
@@ -1222,6 +1222,8 @@ class Mind:
         if not sid or scene is None:
             raise ToolError("There is no active turn for this session.")
         memory = self.memory
+        if name.startswith("handoff_"):
+            return call_handoff(self.store, scene, Outbox(self.config, self.store), name, args)
         if name == "mind_commitment_save":
             values = dict(args)
             if values.get("audience_scope") == "here":

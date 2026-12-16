@@ -27,7 +27,7 @@ from .brief import local_now
 from .conductor import STREAM_LIMIT, FrontLink
 from .config import Config, ensure_layout, socket_path_problem
 from .decisions import Decider
-from . import github
+from . import github, handoffs
 from .mcp import McpServer
 from .memory import Memory, owner_work_seen
 from .mind import MIND_INSTRUCTIONS, TOOLS, WAKE_GRACE, WAKE_REFUSED, Mind
@@ -35,6 +35,7 @@ from .monitors import Monitors
 from .outbox import Outbox
 from .mcp import ToolError
 from .store import Store, now
+from .surfaces import Scene
 
 log = logging.getLogger("vigil")
 
@@ -167,11 +168,34 @@ class Daemon:
         return web.json_response({"monitors": [dict(r) for r in self.store.q(
             "SELECT id,state,next_run,last_checked,last_fingerprint,last_error FROM monitors ORDER BY id")]})
 
+    async def _handoffs(self, request: web.Request) -> web.Response:
+        # Administrative preview/decisions require control authority, not a session
+        # token, query-supplied space or the more limited paired outbox credential.
+        if not self._authorized(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        scene = Scene(session="control", audience="owner", surface="control", place="owner")
+        try:
+            ident = request.match_info.get("id")
+            if ident is None:
+                return web.json_response({"handoffs": handoffs.listing(self.store, scene)})
+            action = request.match_info.get("action")
+            if action:
+                change = handoffs.approve if action == "approve" else handoffs.cancel
+                item = change(self.store, int(ident))
+            else:
+                item = handoffs.get(self.store, scene, int(ident))
+        except (ValueError, ToolError) as error:
+            return web.json_response({"error": str(error)}, status=400)
+        return web.json_response({"handoff": item})
+
     def proactive_routes(self) -> list[web.RouteDef]:
         return [web.get("/status", self._public_status), web.get("/outbox", self._outbox),
                 web.get("/outbox/{id}", self._outbox_item),
                 web.post("/outbox/{id}/{action:ack|resolve}", self._outbox_change),
-                web.get("/control/monitors", self._monitors)]
+                web.get("/control/monitors", self._monitors),
+                web.get("/control/handoffs", self._handoffs),
+                web.get("/control/handoffs/{id}", self._handoffs),
+                web.post("/control/handoffs/{id}/{action:approve|cancel}", self._handoffs)]
 
     async def _status(self, request: web.Request) -> web.Response:
         if not self._authorized(request):

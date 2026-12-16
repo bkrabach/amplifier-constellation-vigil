@@ -511,7 +511,7 @@ def test_mind_tools_are_fixed_and_owner_outbox_is_not_a_cross_room_escape(config
     assert all(tool["inputSchema"]["required"] for tool in PERSONAL_TOOLS)
     assert len({tool["name"] for tool in TOOLS}) == len(TOOLS)
     digest = hashlib.sha256(json.dumps(PERSONAL_TOOLS, sort_keys=True).encode()).hexdigest()
-    assert digest == "a49c02847a0e91a2f1b534e3d75407ebf0c44037c9c727b20f3b5d9af694ce09"
+    assert digest == "d5c5f752cd2bbea70a41599d1fd369d307179bb0838eb9f439a7b342dff1c54f"
     daemon = SimpleNamespace(config=config, store=store, memory=Memory(store, config), decider=None)
     mind = Mind(daemon)
     mind.tokens.update(owner="owner", group="group")

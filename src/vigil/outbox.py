@@ -18,6 +18,29 @@ from .store import Store, now
 KINDS = ("briefing", "decision", "interrupt", "fyi")
 
 
+def resolve(store: Store, ident: int, resolution: dict) -> bool:
+    """First decision wins; linked snapshot release commits with the owner receipt."""
+    from .handoffs import resolve_decision
+
+    if isinstance(ident, bool) or not isinstance(ident, int) or not 1 <= ident <= 2**63 - 1:
+        raise ToolError("Invalid outbox id.")
+    with store.transaction():
+        row = store.one("SELECT * FROM outbox WHERE id=?", (ident,))
+        if not row:
+            return False
+        if row["state"] == "resolved":
+            if json.loads(row["resolution_json"]) != resolution:
+                raise ToolError("This item already has a different resolution.")
+            return True
+        choice = resolution.get("choice")
+        if row["kind"] == "decision" and choice not in json.loads(row["options_json"]):
+            raise ToolError("Choose one of this decision's concrete options.")
+        resolve_decision(store, ident, choice)
+        store.run("UPDATE outbox SET state='resolved',resolved_at=?,resolution_json=? WHERE id=?",
+                  (now(), json.dumps(resolution), ident))
+    return True
+
+
 def clock(value: str) -> tuple[int, int]:
     parsed = dt.datetime.strptime(value, "%H:%M")
     return parsed.hour, parsed.minute
@@ -261,15 +284,7 @@ class Outbox:
         if not row:
             return None
         if action == "resolve":
-            resolution = resolution or {}
-            if row["state"] == "resolved" and json.loads(row["resolution_json"]) != resolution:
-                raise ToolError("This item already has a different resolution.")
-            choice = resolution.get("choice")
-            if row["kind"] == "decision" and choice not in json.loads(row["options_json"]):
-                raise ToolError("Choose one of this decision's concrete options.")
-            if row["state"] != "resolved":
-                self.store.run("UPDATE outbox SET state='resolved',resolved_at=?,resolution_json=? WHERE id=?",
-                               (now(), json.dumps(resolution), ident))
+            resolve(self.store, ident, resolution or {})
         elif action == "ack" and row["state"] == "pending":
             self.store.run("UPDATE outbox SET state='acked',acked_at=? WHERE id=?", (now(), ident))
         elif action == "ack" and row["state"] == "digested":
@@ -277,3 +292,6 @@ class Outbox:
             # beside its digest. Preserve the publication state and record ack.
             self.store.run("UPDATE outbox SET acked_at=COALESCE(acked_at,?) WHERE id=?", (now(), ident))
         return self.decode(self.store.one("SELECT * FROM outbox WHERE id=?", (ident,)))
+
+    def resolve(self, ident: int, resolution: dict) -> dict | None:
+        return self.transition(ident, "resolve", resolution)
