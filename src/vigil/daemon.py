@@ -15,6 +15,9 @@ import logging.handlers
 import os
 import signal
 import time
+import secrets
+import platform
+from pathlib import Path
 from typing import Any
 
 from aiohttp import web
@@ -28,6 +31,9 @@ from . import github
 from .mcp import McpServer
 from .memory import Memory, owner_work_seen
 from .mind import MIND_INSTRUCTIONS, TOOLS, WAKE_GRACE, WAKE_REFUSED, Mind
+from .monitors import Monitors
+from .outbox import Outbox
+from .mcp import ToolError
 from .store import Store, now
 
 log = logging.getLogger("vigil")
@@ -44,6 +50,8 @@ class Daemon:
             log.info("read again %d game turn(s) that an earlier reader had filed as direct sessions", reread)
         self.decider = Decider(config, self.store)
         self.mind = Mind(self)
+        self.outbox = Outbox(config, self.store)
+        self.monitors = Monitors(self)
         self.links: dict[int, FrontLink] = {}
         self.started = time.time()
         self._wake = asyncio.Event()
@@ -79,7 +87,91 @@ class Daemon:
     def _authorized(self, request: web.Request) -> bool:
         expected = self.config.secret("control-token")
         header = request.headers.get("Authorization", "")
-        return bool(expected) and header == f"Bearer {expected}"
+        return bool(expected) and secrets.compare_digest(header.encode(), f"Bearer {expected}".encode())
+
+    def _outbox_authorized(self, request: web.Request) -> bool:
+        token = self.config.secret("outbox-token")
+        header = request.headers.get("Authorization", "")
+        return self._authorized(request) or (bool(token) and secrets.compare_digest(header.encode(), f"Bearer {token}".encode()))
+
+    def self_status(self) -> dict[str, Any]:
+        installed = engine.installation_status(self.config)
+        procs = [link.runtime for link in self.links.values()] + list(self.mind.home.procs.values())
+        if self.monitors.proc:
+            procs.append(self.monitors.proc)
+        def process_sha256(proc) -> str | None:
+            if platform.system() == "Linux":
+                try:
+                    return engine._sha256(Path(f"/proc/{proc.proc.pid}/exe"))
+                except OSError:
+                    pass
+            return None
+
+        running = [{
+            "pid": proc.proc.pid, "runtime": proc.spec.name,
+            "version": ((proc.initialize_result or {}).get("agentInfo") or {}).get("version"),
+            "launch_sha256": proc.launch_sha256,
+            "process_executable_sha256": process_sha256(proc),
+        } for proc in procs if proc.alive]
+        turns = len(self.mind.turns) + len(self.mind.home.turns) + int(self.monitors.active)
+        return {
+            "schema": 1, "vigil_version": __version__, "python_version": platform.python_version(),
+            "pinned_runtime": {"version": engine.DEFAULT_VERSION, **engine.RELEASES.get(engine.DEFAULT_VERSION, {}).get(engine.platform_key(), {})},
+            "installed_runtime": installed, "running_runtimes": running,
+            "daemon_pid": os.getpid(), "uptime_seconds": int(time.time() - self.started),
+            "active_turns": turns, "safe_idle": turns == 0 and not self.mind.home.busy and not self.mind._task_lock.locked() and not self._stop.is_set(),
+            "idle_check_atomic": False,
+        }
+
+    async def _public_status(self, request: web.Request) -> web.Response:
+        if not self._outbox_authorized(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        return web.json_response(self.self_status())
+
+    async def _outbox(self, request: web.Request) -> web.Response:
+        if not self._outbox_authorized(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        try:
+            items = self.outbox.listing(after=max(0, int(request.query.get("after", 0))),
+                                        limit=int(request.query.get("limit", 50)),
+                                        include_quiet=request.query.get("include_quiet") == "true")
+        except ValueError:
+            return web.json_response({"error": "invalid pagination"}, status=400)
+        return web.json_response({"schema": 1, "items": items, "next_after": items[-1]["id"] if items else None})
+
+    async def _outbox_change(self, request: web.Request) -> web.Response:
+        if not self._outbox_authorized(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        try:
+            body = await request.json() if request.can_read_body else {}
+            if not isinstance(body, dict) or set(body) - {"choice", "notes"} or len(json.dumps(body)) > 16000 or any(not isinstance(v, str) for v in body.values()):
+                raise ValueError("Invalid resolution")
+            result = self.outbox.transition(int(request.match_info["id"]), request.match_info["action"], body)
+        except (ValueError, ToolError):
+            return web.json_response({"error": "invalid item or resolution; decisions require a listed choice"}, status=400)
+        return web.json_response({"item": result}, status=200 if result else 404)
+
+    async def _outbox_item(self, request: web.Request) -> web.Response:
+        if not self._outbox_authorized(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        try:
+            item = self.outbox.get(int(request.match_info["id"]))
+        except (ValueError, ToolError):
+            return web.json_response({"error": "invalid id"}, status=400)
+        return web.json_response({"item": item}, status=200 if item else 404)
+
+    async def _monitors(self, request: web.Request) -> web.Response:
+        if not self._authorized(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        # No last_compared_json/cursors in operational status: those can be mailbox data.
+        return web.json_response({"monitors": [dict(r) for r in self.store.q(
+            "SELECT id,state,next_run,last_checked,last_fingerprint,last_error FROM monitors ORDER BY id")]})
+
+    def proactive_routes(self) -> list[web.RouteDef]:
+        return [web.get("/status", self._public_status), web.get("/outbox", self._outbox),
+                web.get("/outbox/{id}", self._outbox_item),
+                web.post("/outbox/{id}/{action:ack|resolve}", self._outbox_change),
+                web.get("/control/monitors", self._monitors)]
 
     async def _status(self, request: web.Request) -> web.Response:
         if not self._authorized(request):
@@ -95,6 +187,7 @@ class Daemon:
             "uptime_seconds": int(time.time() - self.started),
             "runtime": {"main": self.config.main_runtime, "background": self.config.background_runtime, "configured": self.config.runtime_names(), "model": self.engine_model()},
             "running_turns": len(self.mind.turns),
+            "self_status": self.self_status(),
             "attached": [{"link": link.id, "sessions": sorted(link.sessions), "seconds": int(time.time() - link.opened)} for link in self.links.values()],
             "turns_24h": store.one("SELECT count(*) AS n FROM events WHERE kind='prompt' AND ts>?", (day,))["n"],
             "sessions_without_tools_24h": store.one("SELECT count(*) AS n FROM sessions WHERE updated>? AND turns>=1 AND tools_seen IS NULL", (day,))["n"],
@@ -166,6 +259,17 @@ class Daemon:
             except TimeoutError:
                 pass
 
+    async def _monitor_loop(self) -> None:
+        """Source checks must not wait for a long-running delegated task to finish."""
+        while not self._stop.is_set():
+            try:
+                await self.monitors.run_due()
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                log.warning("monitor pass failed: %s", type(error).__name__)
+            await asyncio.sleep(20)
+
     async def _maybe_dream(self) -> None:
         at = str(self.config.mind("dream_at", "03:30"))
         if at in ("", "off"):
@@ -187,6 +291,19 @@ class Daemon:
 
     # ---- lifecycle -----------------------------------------------------------------
     async def run(self) -> None:
+        import fcntl
+
+        path = self.config.home / "run/daemon.lock"
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with path.open("a") as lease:
+            try:
+                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RuntimeError("A Vigil daemon is already running for this home.") from None
+            await self._run()
+
+    async def _run(self) -> None:
+        self.monitors.sync()
         interrupted = self.store.recover_events()
         if interrupted:
             log.warning("%s turn(s) were in flight when the daemon last stopped; they are marked interrupted, not replayed", interrupted)
@@ -194,6 +311,8 @@ class Daemon:
         if not self.config.secret("control-token"):
             import secrets as pysecrets
             self.config.write_secret("control-token", pysecrets.token_urlsafe(32))
+        if not self.config.secret("outbox-token"):
+            self.config.write_secret("outbox-token", secrets.token_urlsafe(32))
 
         app = web.Application(client_max_size=4 * 1024 * 1024)
         mcp = McpServer(TOOLS, self.mind.valid_token, self.mind.call, MIND_INSTRUCTIONS)
@@ -206,6 +325,7 @@ class Daemon:
             app.add_routes(McpServer(github.TOOLS, lambda token: token in self.mind.tokens, self.mind.github_call, github.INSTRUCTIONS,
                                      path=github.PATH, name=github.SERVER, title="GitHub, read only").routes())
         app.add_routes([web.get("/control/status", self._status), web.post("/control/dream", self._dream)])
+        app.add_routes(self.proactive_routes())
         runner = web.AppRunner(app, access_log=None)
         await runner.setup()
         await web.TCPSite(runner, "127.0.0.1", self.config.mcp_port).start()
@@ -221,12 +341,15 @@ class Daemon:
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.add_signal_handler(sig, self._stop.set)
         scheduler = asyncio.create_task(self._scheduler())
+        monitor_loop = asyncio.create_task(self._monitor_loop())
         log.info("vigil %s awake for %s: socket %s, mind %s, runtime %s (%s)", __version__, self.config.agent_name, path,
                  self.config.mind_url, self.config.main_runtime, self.engine_model() or "model unknown")
         try:
             await self._stop.wait()
         finally:
             scheduler.cancel()
+            monitor_loop.cancel()
+            await asyncio.gather(scheduler, monitor_loop, return_exceptions=True)
             server.close()  # no new connections; the bridge falls back to the runtime meanwhile
             # Let turns that are running finish. Cutting one off leaves its experience
             # unsure what happened (a game connector then holds further work for review).

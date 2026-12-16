@@ -50,6 +50,43 @@ REPOSITORY = "microsoft/amplifier-constellation-runtime"
 #: the next turn is unaffected. 0.15.15 changed only the ChatGPT model catalog.
 #: Neither changes a tool definition.
 RELEASES: dict[str, dict[str, dict[str, str]]] = {
+    # Verified against SHA256SUMS, per-package manifests, and unpacked binaries.
+    "0.15.21": {
+        "linux-aarch64": {
+            "asset_sha256": "10b5dc36be8d4206ae7ae0d4f0b6f7faa9d2e084b3bc3a4028d6a2b228b844ed",
+            "binary_sha256": "e9e0b1c38fd3082ab5f98f184021887c382ef1b748cb3c67d175feb475ea1643",
+        },
+        "linux-x86_64": {
+            "asset_sha256": "68a68ade95a9f0fa63786f4d8332826ab5c151615acf0aa09730da0aae24f220",
+            "binary_sha256": "bbabc84653f3e975d427d1f9eff5a344048b2973d62d7d15e96a084b23135df8",
+        },
+        "macos-aarch64": {
+            "asset_sha256": "406f81618c8e0a177e2c004962b4b8b5529dab8c0ec9f22f6f8ecfa5e1a7903c",
+            "binary_sha256": "88626b3f18d09d45d8947050cb712c97bb91fedad3e00c763e2693cc535db157",
+        },
+        "macos-x86_64": {
+            "asset_sha256": "8d0665fa9c32c9682a69b460f11a2e9db1d7de3435ad3ae4f951e869a0df86c7",
+            "binary_sha256": "6a49d9791e741532a65c541fb07960d6c300efe37d3099820462f652c1e1b885",
+        },
+    },
+    "0.15.20": {
+        "linux-aarch64": {
+            "asset_sha256": "e7ff63521ae08eeb1a4b6704639b300b6d18fb38d7ad78bbe877ec42bbb9f828",
+            "binary_sha256": "72791d11194ff34e9d484c000686d4290f9bfe7aeaae7eb3dc16351fac792515",
+        },
+        "linux-x86_64": {
+            "asset_sha256": "a60a0f4f1d71795b3dd754832384f1467487db30ec94e14acea7cb346b0ab5e1",
+            "binary_sha256": "5bb97cef5d4d65db680853ea5eafabf4615b6009ee06f6ce73751aa51c40c83a",
+        },
+        "macos-aarch64": {
+            "asset_sha256": "f97855a0dddfeb943b4dfdebd497f3d39771680f40e71338ecc12e8dfdf312ac",
+            "binary_sha256": "2829e84ccf1b04daae14e0ca345118c9441ff20a00a36dba0d960cd8ca366168",
+        },
+        "macos-x86_64": {
+            "asset_sha256": "3f85b056dc55c21acbeb4831d67fb1746d215cac0f3a40cbbfd07a0cecdecc36",
+            "binary_sha256": "6ccbb009274786e52726c8e9e311bfd264c400a0b117bd333295856c546b9eba",
+        },
+    },
     "0.15.16": {
         "linux-aarch64": {
             "asset_sha256": "78a36160466ee46eb7b82ff327f6b4eed9ce7e8460963546d59cec74fec2da9c",
@@ -121,11 +158,12 @@ RELEASES: dict[str, dict[str, dict[str, str]]] = {
         },
     },
 }
-DEFAULT_VERSION = "0.15.16"
+DEFAULT_VERSION = "0.15.21"
 
 #: Mind tools that change Vigil's own memory. The engine is told it may call them
 #: without asking, since nothing outside Vigil is affected.
-MUTATING_TOOLS = ("mind_note", "mind_forget", "mind_link_identity", "mind_follow_up", "mind_cancel", "mind_delegate")
+MUTATING_TOOLS = ("mind_note", "mind_forget", "mind_link_identity", "mind_follow_up", "mind_cancel", "mind_delegate",
+                  "mind_commitment_save", "mind_outbox_emit")
 
 #: Sibling models offered for per-session switching, by provider kind.
 SIBLINGS = {
@@ -138,7 +176,8 @@ SIBLINGS = {
 def platform_key() -> str:
     machine = platform.machine().lower()
     arch = {"arm64": "aarch64", "amd64": "x86_64"}.get(machine, machine)
-    return f"{platform.system().lower()}-{arch}"
+    system = platform.system().lower()
+    return f"{'macos' if system == 'darwin' else system}-{arch}"
 
 
 def binary_path(config: Config) -> Path:
@@ -155,6 +194,19 @@ def _sha256(path: Path) -> str:
         for chunk in iter(lambda: handle.read(1 << 20), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def installation_status(config: Config) -> dict[str, Any] | None:
+    try:
+        record = json.loads((config.home / "engine/installation.json").read_text())
+        if not isinstance(record, dict):
+            return None
+        actual = _sha256(binary_path(config))
+        pin = RELEASES.get(record.get("version"), {}).get(record.get("platform"), {})
+        return {**record, "actual_binary_sha256": actual, "record_matches_binary": actual == record.get("binary_sha256"),
+                "matches_published_pin": actual == pin.get("binary_sha256")}
+    except (OSError, ValueError, TypeError):
+        return None
 
 
 def install(config: Config, version: str = DEFAULT_VERSION, source: str | None = None, allow_unpinned: bool = False) -> Path:
@@ -186,6 +238,8 @@ def install(config: Config, version: str = DEFAULT_VERSION, source: str | None =
                 raise RuntimeError("Downloaded runtime archive failed its checksum.")
             with tarfile.open(archive) as tar:
                 member = tar.getmember("agent-runtime")
+                if not member.isfile():
+                    raise RuntimeError("Runtime archive does not contain a regular binary.")
                 extracted = tar.extractfile(member)
                 assert extracted is not None
                 data = extracted.read()

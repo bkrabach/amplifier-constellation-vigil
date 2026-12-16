@@ -108,7 +108,7 @@ class McpServer:
         return _rpc(request_id, error=(-32601, f"Method not found: {method}"))
 
 
-async def _open(http: aiohttp.ClientSession, server: dict[str, Any], timeout: float) -> Any:
+async def _open(http: aiohttp.ClientSession, server: dict[str, Any], timeout: float, *, max_bytes: int | None = None) -> Any:
     """Start a session with an HTTP MCP server described the way ACP describes it in
     `mcpServers` (`{type:"http", url, headers:[{name,value}]}`) and return its sender."""
     headers = {h["name"]: h["value"] for h in server.get("headers") or [] if isinstance(h, dict) and h.get("name")}
@@ -122,7 +122,15 @@ async def _open(http: aiohttp.ClientSession, server: dict[str, Any], timeout: fl
                 headers["Mcp-Session-Id"] = session_id
             if response.status == 202:
                 return None
-            text = await response.text()
+            if max_bytes is None:
+                text = await response.text()
+            else:
+                data = bytearray()
+                async for chunk in response.content.iter_chunked(16384):
+                    data.extend(chunk)
+                    if len(data) > max_bytes:
+                        raise RuntimeError("MCP response too large")
+                text = data.decode(response.charset or "utf-8")
             if response.status >= 300:
                 raise RuntimeError(f"HTTP {response.status}")
             if "text/event-stream" in response.headers.get("Content-Type", ""):

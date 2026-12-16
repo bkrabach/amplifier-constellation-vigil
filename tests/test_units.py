@@ -1062,9 +1062,9 @@ def test_a_home_whose_socket_path_cannot_exist_is_refused(tmp_path: Path):
     assert socket_path_problem(Path(str(exact) + "c")) is not None
 
 
-def test_the_default_engine_is_pinned_for_both_linux_platforms():
+def test_the_default_engine_is_pinned_for_linux_and_macos():
     pins = engine.RELEASES[engine.DEFAULT_VERSION]
-    assert set(pins) == {"linux-aarch64", "linux-x86_64"}
+    assert set(pins) == {"linux-aarch64", "linux-x86_64", "macos-aarch64", "macos-x86_64"}
     for entry in pins.values():
         assert all(len(entry[key]) == 64 for key in ("asset_sha256", "binary_sha256"))
 

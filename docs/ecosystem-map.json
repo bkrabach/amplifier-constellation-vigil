@@ -3,15 +3,15 @@
   "citations": [
     {
       "path": "README.md",
-      "ref": "1eaa19150a11d607ba1225d839e69713634658bb",
-      "sha256": "714cdea6b1f389a275a92690fa846ea41005aa05dabd9bad748b4f3c6529715c",
-      "url": "https://github.com/bkrabach/amplifier-constellation-vigil/blob/1eaa19150a11d607ba1225d839e69713634658bb/README.md"
+      "ref": "52301ee4693a43592cb6f5e29030ce2c1b56aa09",
+      "sha256": "38eeb3bf0897588a64fe464ca39e31b7d70c2645390ecdcb690e2ce4e5040a44",
+      "url": "https://github.com/bkrabach/amplifier-constellation-vigil/blob/52301ee4693a43592cb6f5e29030ce2c1b56aa09/README.md"
     },
     {
       "path": "docs/DESIGN.md",
-      "ref": "1eaa19150a11d607ba1225d839e69713634658bb",
-      "sha256": "5990ae94c0ce5ba1227b9b225ab7718c4f198bf027d607f51e870b40975e86d0",
-      "url": "https://github.com/bkrabach/amplifier-constellation-vigil/blob/1eaa19150a11d607ba1225d839e69713634658bb/docs/DESIGN.md"
+      "ref": "52301ee4693a43592cb6f5e29030ce2c1b56aa09",
+      "sha256": "acd3f3a4b62302d6490a24e62b27c284d930a9756c5f0dba28e9979552370f38",
+      "url": "https://github.com/bkrabach/amplifier-constellation-vigil/blob/52301ee4693a43592cb6f5e29030ce2c1b56aa09/docs/DESIGN.md"
     }
   ],
   "display_name": "Vigil",
@@ -69,12 +69,12 @@
     {
       "id": "scheduler",
       "kind": "internal",
-      "label": "Follow-ups and background work"
+      "label": "Timers, source monitors and background work"
     },
     {
       "id": "mind",
       "kind": "internal",
-      "label": "Mind: memory and presence brief"
+      "label": "Mind: memory, commitments and owner outbox"
     },
     {
       "id": "runtime",
@@ -91,9 +91,10 @@
     "Vigil is an independent open-source project maintained in its own repository. It is not one of the Microsoft components in the Constellation family index.",
     "Vigil is an engine an Agent Instance selects, not an Agent Instance itself: identity, tokens, attention and context sources stay with the Instance.",
     "The default runtime is Constellation Runtime; any other ACP agent can be the main runtime or take delegated work.",
-    "Experiences are unchanged and attach to the Instance as before. Each experience still decides when the agent may speak.",
+    "Existing ACP experiences attach to the Instance unchanged. Private owner delivery requires an explicitly paired polling intake; the outbox never injects prompts into connector-owned sessions.",
     "Decision models are optional; without one Vigil falls back to plain rules.",
-    "Tested on Linux with systemd user services. The map shows scope, not a compatibility claim for every ACP agent or host."
+    "Personal-assistant mode is opt-in and defaults to strict cross-space privacy. Read-only source checks stay quiet on unchanged compared values; optional drafts have no connector MCP or write permissions.",
+    "Linux systemd behavior is retained. Published macOS Runtime hashes and LaunchAgent rendering are verified on Linux; live launchd, provider and exact-resume qualification remain canary work. Artifacts are not signed/notarized. The map is scope, not compatibility certification."
   ],
   "page_kind": "engine infrastructure",
   "product_site": {
@@ -101,7 +102,7 @@
     "url": "https://bkrabach.github.io/amplifier-constellation-vigil/"
   },
   "purpose": "Keep a Constellation agent awake between messages: one memory across every place, promises it keeps, and background work of its own. An independent open-source project.",
-  "ref": "1eaa19150a11d607ba1225d839e69713634658bb",
+  "ref": "52301ee4693a43592cb6f5e29030ce2c1b56aa09",
   "repository": "bkrabach/amplifier-constellation-vigil",
   "roles": [],
   "start_cta": {
@@ -109,7 +110,7 @@
     "label": "Install Vigil",
     "url": "https://github.com/bkrabach/amplifier-constellation-vigil#install"
   },
-  "summary": "An always-on engine that an Agent Instance can select. Outside it is an ordinary ACP agent; inside, a daemon keeps memory and a schedule and drives a runtime of your choice.",
+  "summary": "An always-on engine an Agent Instance selects. A daemon drives any ACP runtime, keeps audience-scoped memory and commitments, and optionally checks read-only sources for private, budgeted owner delivery.",
   "supports_roles": [
     "Agent Instance"
   ],

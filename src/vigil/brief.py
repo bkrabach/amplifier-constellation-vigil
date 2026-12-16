@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo
 from .config import Config
 from .memory import OWNER_WORK_CHARS, Memory, clip, owner_work
 from .surfaces import Scene
+from . import commitments, schedule
 
 OPEN = "[Vigil presence brief]"
 CLOSE = "[/Vigil presence brief]"
@@ -91,7 +92,7 @@ def _names_here(scene: Scene, memory: Memory) -> list[str]:
 #: What goes first when a brief is over its budget. Recall and news from other places
 #: are the least certain to matter here; who is present, what is due and the owner's
 #: standing instructions are never cut.
-_TRIM_ORDER = ("recall", "elsewhere", "people", "activity", "notebook", "ahead")
+_TRIM_ORDER = ("recall", "elsewhere", "people", "activity", "notebook", "schedule", "ahead", "commitments")
 
 
 def _fit(rows: list[tuple[str, bool, str]], budget: int) -> str:
@@ -247,6 +248,16 @@ def compose(scene: Scene, memory: Memory, config: Config, extras: dict[str, Any]
     for line in extras.get("lines") or []:
         add(line)
 
+    ledger = commitments.listing(memory.store, scene, limit=5)
+    if ledger:
+        add("Your durable commitments (a due check is not proof of completion):", "commitments", True)
+        for item in ledger:
+            due = ""
+            if item["due_at"] is not None:
+                due = f", overdue (due {ago(item['due_at'])})" if item["due_at"] <= time.time() else f", due {until(item['due_at'])}"
+            blocked = f"; needs decision: {clip(item['blocking_decision'], 100)}" if item["blocking_decision"] else ""
+            add(f"- #{item['id']} [{item['status']}{due}] {clip(item['title'], 160)}{blocked}", "commitments")
+
     recall = extras.get("recall") or []
     if recall:
         add("Possibly relevant, from your memory:", "recall", True)
@@ -259,6 +270,11 @@ def compose(scene: Scene, memory: Memory, config: Config, extras: dict[str, Any]
     standing = extras.get("instructions")
     if standing:
         add("Standing instructions from your owner: " + clip(standing, 700))
+
+    if scene.audience == "owner":
+        sched_line = schedule.brief_line(config, memory.store)
+        if sched_line:
+            add(sched_line, "schedule")
 
     total, subjects = memory.note_subjects(scene)
     if total:

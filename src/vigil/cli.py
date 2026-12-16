@@ -94,9 +94,28 @@ def cmd_init(args: argparse.Namespace) -> None:
             sys.exit(f"--identity takes surface=handle, got {item}")
         identities.append(f"{{ surface = {_q(surface)}, handle = {_q(handle)} }}")
     workspace = args.workspace or "${VIGIL_HOME}/workspace"
+    workiq_url = getattr(args, "workiq_url", None)
+    workiq_text, descriptor = "", None
+    if workiq_url:
+        from .workiq import preset
+        if getattr(args, "profile", None) != "personal-assistant":
+            sys.exit("--workiq-url requires --profile personal-assistant.")
+        try:
+            workiq_text, descriptor = preset(workiq_url)
+        except ValueError as error:
+            sys.exit(str(error))
     target.write_text(TEMPLATE.format(
-        name=_q(args.name), timezone=_q(args.timezone), workspace=_q(workspace), owner_name=_q(args.owner_name),
+        name=_q(args.name), timezone=_q(args.timezone or ("America/Los_Angeles" if workiq_url else "UTC")),
+        workspace=_q(workspace), owner_name=_q(args.owner_name),
         os_user=_q(args.os_user), identities=", ".join(identities), port=args.mcp_port))
+    if getattr(args, "profile", None) == "personal-assistant":
+        text = target.read_text().replace("[mind]\n", '[mind]\nprofile = "personal_assistant"\ncross_space = "strict"\n')
+        text += '\n[attention_budget]\nquiet_hours_start = "20:00"\nquiet_hours_end = "08:00"\nmax_interrupts_per_day = 3\nbriefing_times = ["08:00", "16:00"]\nexception_senders = []\nexception_keywords = []\n'
+        target.write_text(text)
+    if descriptor:
+        from .config import Config
+        target.write_text(target.read_text() + workiq_text)
+        Config.load(home).write_secret("workiq-source", json.dumps(descriptor))
     os.chmod(target, 0o600)
     print(f"Created {target}")
 
@@ -139,12 +158,13 @@ def cmd_engine(args: argparse.Namespace) -> None:
         print(json.dumps(document["config"], indent=2))
 
 
-def _control(args: argparse.Namespace, path: str, method: str = "GET") -> dict:
+def _control(args: argparse.Namespace, path: str, method: str = "GET", body: dict | None = None) -> dict:
     from .config import Config
 
     config = Config.load(args.home)
     request = urllib.request.Request(f"http://127.0.0.1:{config.mcp_port}{path}", method=method,
-                                     headers={"Authorization": f"Bearer {config.secret('control-token') or ''}"})
+                                     data=json.dumps(body).encode() if body is not None else None,
+                                     headers={"Authorization": f"Bearer {config.secret('control-token') or ''}", "Content-Type": "application/json"})
     import time
 
     # A daemon that was just (re)started needs a moment before it listens.
@@ -160,6 +180,41 @@ def _control(args: argparse.Namespace, path: str, method: str = "GET") -> dict:
                 sys.exit(f"The daemon is not answering on port {config.mcp_port}: {error.reason if hasattr(error, 'reason') else error}")
             time.sleep(0.5)
     raise AssertionError("unreachable")
+
+
+def cmd_proactive(args: argparse.Namespace) -> None:
+    if args.command == "monitors":
+        result = _control(args, "/control/monitors")
+    else:
+        if args.action == "list":
+            result = _control(args, f"/outbox?after={args.after}&limit={args.limit}&include_quiet=true")
+        else:
+            if args.id is None:
+                sys.exit("show/ack/resolve requires --id.")
+            result = _control(args, f"/outbox/{args.id}") if args.action == "show" else _control(
+                args, f"/outbox/{args.id}/{args.action}", "POST", {"choice": args.choice} if args.choice else {})
+    print(json.dumps(result, indent=2))
+
+
+def cmd_self_status(args: argparse.Namespace) -> None:
+    """No model calls, session creation, provider traffic, or daemon startup."""
+    import platform
+    from . import __version__, engine
+    from .config import Config
+
+    config = Config.load(args.home)
+    request = urllib.request.Request(f"http://127.0.0.1:{config.mcp_port}/status",
+                                     headers={"Authorization": f"Bearer {config.secret('control-token') or ''}"})
+    try:
+        with urllib.request.urlopen(request, timeout=3) as response:
+            report = json.load(response)
+    except (OSError, ValueError):
+        report = {"schema": 1, "vigil_version": __version__, "python_version": platform.python_version(),
+                  "pinned_runtime": {"version": engine.DEFAULT_VERSION, **engine.RELEASES[engine.DEFAULT_VERSION].get(engine.platform_key(), {})},
+                  "installed_runtime": engine.installation_status(config), "running_runtimes": None,
+                  "daemon_pid": None, "uptime_seconds": None, "active_turns": None,
+                  "safe_idle": False, "idle_check_atomic": False, "daemon_status": "unavailable"}
+    print(json.dumps(report, indent=2))
 
 
 def cmd_wake(args: argparse.Namespace) -> None:
@@ -229,11 +284,17 @@ def cmd_status(args: argparse.Namespace) -> None:
         # For a script that is about to restart the daemon: `vigil status --wait-idle 120 &&
         # systemctl --user restart ...` goes ahead only when no turn is running.
         deadline = time.monotonic() + max(0.0, args.wait_idle)
-        while status.get("running_turns") and time.monotonic() < deadline:
+
+        def idle() -> bool:
+            if "self_status" in status:
+                return status["self_status"].get("safe_idle") is True
+            return status.get("running_turns") == 0
+
+        while not idle() and time.monotonic() < deadline:
             time.sleep(1.0)
             status = _control(args, "/control/status")
-        if status.get("running_turns"):
-            print(f"{status['running_turns']} turn(s) still running after {args.wait_idle:.0f}s; not idle", file=sys.stderr)
+        if not idle():
+            print(f"Daemon still busy after {args.wait_idle:.0f}s; not idle", file=sys.stderr)
             raise SystemExit(3)
     if args.json:
         print(json.dumps(status, indent=2))
@@ -370,11 +431,13 @@ def main() -> None:
     p.add_argument("--name", required=True)
     p.add_argument("--owner-name", required=True)
     p.add_argument("--os-user", default=os.environ.get("USER", ""))
-    p.add_argument("--timezone", default="UTC")
+    p.add_argument("--timezone")
     p.add_argument("--workspace")
     p.add_argument("--mcp-port", type=int, default=47821)
     p.add_argument("--identity", action="append", help="surface=handle, repeatable")
     p.add_argument("--force", action="store_true")
+    p.add_argument("--profile", choices=["personal-assistant"])
+    p.add_argument("--workiq-url", help="enroll the read-only WorkIQ starter (personal-assistant profile)")
     p.set_defaults(func=cmd_init)
 
     p = sub.add_parser("secret", help="store a named secret from stdin, a file or an environment variable")
@@ -401,6 +464,23 @@ def main() -> None:
     p.add_argument("--json", action="store_true")
     p.add_argument("--wait-idle", type=float, metavar="SECONDS", help="wait up to this long for no turn to be running; exit 3 if one still is")
     p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("self-status", help="update-provider status, without creating an agent session")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_self_status)
+
+    p = sub.add_parser("monitors", help="scheduled source-check status (no source contents or credentials)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_proactive)
+
+    p = sub.add_parser("outbox", help="inspect, acknowledge, or resolve owner delivery items")
+    p.add_argument("action", nargs="?", choices=["list", "show", "ack", "resolve"], default="list")
+    p.add_argument("--id", type=int)
+    p.add_argument("--choice")
+    p.add_argument("--after", type=int, default=0)
+    p.add_argument("--limit", type=int, default=50)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_proactive)
 
     p = sub.add_parser("wake", help="show, hold or release wake-ups for a place")
     p.add_argument("--hold", action="append", metavar="PLACE", help="a surface name (minecraft, slack) or the start of a place key; repeatable")

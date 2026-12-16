@@ -29,6 +29,9 @@ from .mcp import ToolError, call_tool, list_tools
 from .memory import OWNER_WORK_CHARS, Memory, audience_fits, clip, owner_work_seen
 from .store import now
 from .surfaces import Scene
+from .personal_tools import TOOLS as PERSONAL_TOOLS
+from . import commitments, schedule
+from .outbox import Outbox
 
 log = logging.getLogger("vigil.mind")
 
@@ -108,6 +111,8 @@ TOOLS: list[dict[str, Any]] = [
         "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
     },
 ]
+
+TOOLS += PERSONAL_TOOLS
 
 MIND_INSTRUCTIONS = "Your own notebook, journal, people and follow-ups. Results are already limited to what the current audience may know."
 
@@ -1217,6 +1222,37 @@ class Mind:
         if not sid or scene is None:
             raise ToolError("There is no active turn for this session.")
         memory = self.memory
+        if name == "mind_commitment_save":
+            values = dict(args)
+            if values.get("audience_scope") == "here":
+                if scene.audience != "group":
+                    raise ToolError("Explicit here scope requires its destination group conversation.")
+                values["audience_scope"] = f"place:{scene.place}"
+            return commitments.save(self.store, scene, values)
+        if name == "mind_commitment_list":
+            return commitments.listing(self.store, scene, active=args.get("show") != "all")
+        if name == "mind_schedule":
+            if scene.audience != "owner" or scene.surface == "background":
+                raise ToolError("The owner schedule is available only in an owner-private conversation.")
+            section = str(args.get("section") or "all")
+            if section not in schedule.SECTIONS:
+                raise ToolError(f"section must be one of: {', '.join(schedule.SECTIONS)}.")
+            return schedule.snapshot(self.config, self.store, section=section)
+        if name.startswith("mind_outbox_"):
+            if scene.audience != "owner" or scene.surface == "background":
+                raise ToolError("The owner outbox is available only in an owner-private conversation.")
+            outbox = Outbox(self.config, self.store)
+            if name == "mind_outbox_list":
+                return outbox.listing(after=max(0, int(args.get("after", 0))), include_quiet=True, include_deferred=True)
+            if name == "mind_outbox_emit":
+                if set(args) - {"key", "kind", "title", "body", "options"}:
+                    raise ToolError("Outbox policy overrides are not tool arguments.")
+                key = args.get("key")
+                if not isinstance(key, str) or not key or len(key) > 200:
+                    raise ToolError("Give a stable deduplication key of 1–200 characters.")
+                ident = outbox.emit(args.get("kind"), args.get("title"), args.get("body"),
+                                    options=args.get("options"), dedup="mind:" + key)
+                return {"id": ident, "state": "staged", "delivered": False}
         if name == "mind_recall":
             hits = memory.search(scene, str(args.get("query") or ""), int(args.get("limit") or 6))
             if not hits:
@@ -1494,6 +1530,7 @@ class Home:
         self.procs: dict[str, RuntimeProc] = {}
         self.turns: dict[str, Turn] = {}
         self.active: dict[int, tuple[RuntimeProc, str]] = {}
+        self.busy = 0
 
     async def stop(self) -> None:
         for proc in list(self.procs.values()):
@@ -1530,6 +1567,13 @@ class Home:
         raise RequestError.method_not_found(method)
 
     async def run(self, scene: Scene, text: str, runtime: str, task_id: int | None = None, check_finished: str | None = None) -> tuple[str, str]:
+        self.busy += 1
+        try:
+            return await self._run(scene, text, runtime, task_id, check_finished)
+        finally:
+            self.busy -= 1
+
+    async def _run(self, scene: Scene, text: str, runtime: str, task_id: int | None, check_finished: str | None) -> tuple[str, str]:
         proc = await self._runtime(runtime)
         token = secrets.token_urlsafe(24)
         params: dict[str, Any] = {"cwd": proc.spec.cwd, "mcpServers": []}

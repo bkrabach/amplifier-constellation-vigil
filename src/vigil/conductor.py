@@ -52,8 +52,18 @@ class RuntimeProc:
         self.conn: Connection | None = None
         self.initialize_result: dict[str, Any] | None = None
         self.authenticated = False
+        self.launch_sha256: str | None = None
 
     async def start(self) -> None:
+        # A launch-file hash, not a claim about an idle agent's running binary. It
+        # remains attached to this process if an update replaces the on-disk file.
+        from .engine import _sha256
+        from pathlib import Path
+        if self.spec.kind == "native":
+            try:
+                self.launch_sha256 = _sha256(Path(self.spec.command[0]))
+            except OSError:
+                self.launch_sha256 = None
         env = self.config.runtime_env(self.spec)
         stderr = open(self.config.log_dir / f"runtime-{self.spec.name}.log", "ab")
         try:

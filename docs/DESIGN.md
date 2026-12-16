@@ -20,13 +20,13 @@ Vigil is two processes.
 
 **The mind** is what happens around a prompt. It is described below.
 
-**The scheduler** polls for what is due: queued background tasks and the nightly consolidation. Timers do not start work themselves; the loop turns a due item into work and sleeps again. Sleeping costs nothing.
+**The scheduler** polls for what is due: queued background tasks and the nightly consolidation. A separate bounded source-monitor loop checks operator-enrolled read-only tools, so a long delegated task does not delay a source check. Timers do not start work themselves; the loops turn due items into work and sleep again. Sleeping costs nothing.
 
 This follows the five primitives in Anthropic's *Building always-on agents*: an event inbox (the `events` table: every prompt is recorded before it runs and marked interrupted, never replayed, if the daemon dies), timers (the `thoughts` table and the scheduler), memory, permissions, and an outbox (held thoughts with a delivery rule).
 
 ## A turn
 
-1. **Read the scene.** `surfaces.py` turns the prompt into a `Scene`: surface, place, thread, audience, who is speaking, who is present, what was said. Each experience words its prompt differently, so there is one small reader per experience. A prompt from an experience Vigil has never seen still produces a Scene, with the most restrictive audience, so a new adapter works immediately and gets sharper when a reader is added.
+1. **Read the scene.** `surfaces.py` turns the prompt into a `Scene`: surface, place, thread, audience, who is speaking, who is present, what was said. Instance-marked structured Turn Facts take precedence; an attested restrictive audience is not elevated by a configured owner identity. Legacy prose readers remain for hosts without structured facts. A prompt from an experience Vigil has never seen still produces a restrictive Scene.
 2. **Settle people and audience.** Surface handles are resolved to people. A one-to-one conversation with a configured owner identity becomes owner-private.
 3. **Short-circuit if nothing is owed.** If this turn is Vigil's own wake-up and nothing is due, Vigil re-arms the wake-up and returns without calling the runtime.
 4. **Decide by reflex.** Rules first: a greeting needs low effort and no recall. Otherwise one request to a decision model asks two typed questions at once: how much reasoning the message needs, and whether answering depends on earlier context. The effort answer sets the runtime's `thought_level` session option for this turn. The recall answer decides whether to search memory. That search is matched on the message's subject words, not on words like "what" and "the", and returns at most four rows: this place's own first, a note and a past exchange in turn, with notes the agent chose to carry everywhere counted as at home in every place. A row from another place needs at least two subject words in common. The agent's own lookup with `mind_recall` is wider and is not ordered by place. Both obey the same audience rule.
@@ -82,7 +82,7 @@ A link carries the history made under the linked account. Someone known only thr
 
 ## Coming back
 
-No Constellation experience lets an agent post unprompted, and Vigil does not go around them. It has three sanctioned ways to deliver a held thought.
+Vigil does not inject unprompted turns into connector-owned sessions. A separately paired owner outbox now provides private polling delivery, without assuming any experience has implemented intake. Held thoughts retain their existing sanctioned connector paths:
 
 - **Wake chain.** A connector can offer a tool that schedules one later turn in a conversation, at most an hour ahead: `slack_follow_up` in Slack, and `follow_up` in the versions of the game connector that have it. When a turn ends with something still owed in that conversation, Vigil calls that tool itself with a marked goal. When the turn arrives and nothing is due yet, Vigil answers it without a model call and schedules the next hop. When the thought is due, the model gets the turn with it in the brief. If the model scheduled its own follow-up, Vigil leaves it alone until it has come due: the connector keeps one per conversation, and setting Vigil's would replace the agent's and lose its goal. The turn it starts ends like any other, and Vigil's is set then.
   - A wake-up turn is for what was due. If the agent ends it without trying to speak, it chose not to raise it, and the thought is settled; it sets a new follow-up if it should wait. Held open, the same thought would wake the conversation again within seconds, with a model call each time. If the turn tried to speak and could not, or was cut short, the thought stays owed and Vigil comes back no sooner than five minutes later, then ten, twenty and forty, up to an hour, until one is delivered.
@@ -105,6 +105,12 @@ No Constellation experience lets an agent post unprompted, and Vigil does not go
 - **Reports from background work** are held thoughts too, so they use the same paths.
 
 ## Decisions
+
+The personal-assistant slice adds three small stores, not a second source conversation database. `monitors` keeps comparison/cursor state and schedules under a single-daemon home lease; the source retains its own canonical data. Checks call only an exact operator-granted tool that also advertises `readOnlyHint`. The first snapshot is normally quiet, unchanged normalized compared values stay quiet, and failure is distinct from an empty result. Successful snapshot/cursor changes, event completion and optional outbox insertion are one SQLite transaction. Interrupted work waits for its next recurrence, never an immediate replay. Optional drafting has no connector MCP, no mind token, native read-only mode and no approved permission requests; configured provider-hosted tools/computer make it fail closed.
+
+`commitments` is an audience-filtered responsibility ledger. Owner-private is the default; explicitly place-scoped rows are separate and cannot be moved or widened. It is read by tools and the budgeted presence brief, not treated as evidence of completed work. `outbox` is an owner-only display queue with stable ids, explicit decision choices, quiet hours and a daily interruption budget. Briefing digests contain bounded previews and reference original rows. Ack, resolution, runtime completion, external publication and human reading remain different facts. An outbox resolution records judgment but executes no send/calendar change. Exceptions are an explicit operator source-notification policy, not model-supplied authority.
+
+The [README](../README.md#opt-in-personal-assistant-read-and-draft) specifies enrollment, schedule/missed-run semantics, trust marks, API shapes, privacy limits and remaining Mac/WorkIQ qualification. This is deliberately not a general automation engine, a cross-device notification broker or a replacement for Instance policy.
 
 A typed decision model takes some state and a set of closed questions and returns a probability for each option in one pass. It generates no text, so its answer can steer control flow without ever becoming an instruction. Browser Use's Jev-based agent showed the patterns worth copying: ask several typed questions in one request, never let a model's output become an action directly, verify "done" independently, and replay a known path with no model at all. Vigil's uses:
 
