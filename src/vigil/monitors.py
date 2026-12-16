@@ -266,8 +266,12 @@ class Monitors:
     async def run_due(self) -> None:
         if self.lock.locked():
             return
+        from . import schedule
         async with self.lock:
-            for item in self.items:
+            self.outbox = Outbox(self.config, self.store)
+            for base in self.items:
+                # Re-read overrides per monitor so a pause requested mid-sweep takes effect immediately.
+                item = schedule.effective_monitor(base, schedule.load_overrides(self.store))
                 row = self.store.one("SELECT next_run FROM monitors WHERE id=?", (item["id"],))
                 if item.get("enabled", True) is not False and row and row["next_run"] <= now():
                     try:
@@ -278,4 +282,5 @@ class Monitors:
                         # preserves the last snapshot. A slow source must not starve
                         # the other monitors or kill the scheduler's sweep.
                         continue
+            self.outbox = Outbox(self.config, self.store)
             self.outbox.flush()

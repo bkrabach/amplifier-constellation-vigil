@@ -43,10 +43,35 @@ def next_wall(stamp: float, times: list[str], zone: ZoneInfo) -> float:
 
 
 class Outbox:
-    def __init__(self, config: Config, store: Store):
+    def __init__(self, config: Config, store: Store, *, budget_override: dict | None = None):
         self.config, self.store = config, store
         self.zone = ZoneInfo(config.timezone)
-        self.budget = config.get("attention_budget", {}) or {}
+        if budget_override is not None:
+            self._apply_budget(dict(budget_override))
+            return
+        base = dict(config.get("attention_budget", {}) or {})
+        merged = dict(base)
+        raw_overrides = store.meta_get("schedule_overrides")
+        if raw_overrides:
+            try:
+                parsed = json.loads(raw_overrides)
+            except ValueError:
+                parsed = {}
+            attn_override = parsed.get("attention_budget") if isinstance(parsed, dict) else None
+            if isinstance(attn_override, dict):
+                for key in ("quiet_hours_start", "quiet_hours_end", "briefing_times"):
+                    if key in attn_override:
+                        merged[key] = attn_override[key]
+        try:
+            self._apply_budget(merged)
+        except ValueError:
+            if merged == base:
+                raise
+            # A later vigil.toml edit can conflict with a stored override; fall back to base config.
+            self._apply_budget(base)
+
+    def _apply_budget(self, budget: dict) -> None:
+        self.budget = budget
         self.start = clock(self.budget.get("quiet_hours_start", "20:00"))
         self.end = clock(self.budget.get("quiet_hours_end", "08:00"))
         self.times = self.budget.get("briefing_times", ["08:00", "16:00"])
@@ -195,12 +220,13 @@ class Outbox:
             self.store.run("ROLLBACK")
             raise
 
-    def decode(self, row) -> dict:
+    def decode(self, row, *, stamp: float | None = None) -> dict:
+        at = now() if stamp is None else stamp
         result = dict(row)
         result["options"] = json.loads(result.pop("options_json"))
         result["resolution"] = json.loads(result.pop("resolution_json") or "null")
         result["notify"] = (result["kind"] != "fyi" and result["state"] == "pending"
-                            and result["available_at"] <= now() and (bool(result["exception"]) or not self.quiet(now())))
+                            and result["available_at"] <= at and (bool(result["exception"]) or not self.quiet(at)))
         result["untrusted"], result["exception"] = bool(result["untrusted"]), bool(result["exception"])
         result["is_digest"] = bool(result["is_digest"])
         result["digest_items"] = json.loads(result["body"]) if result["is_digest"] else None
@@ -221,6 +247,92 @@ class Outbox:
             "SELECT * FROM outbox WHERE id>? AND state IN ('pending','acked') AND available_at<=? "
             "AND (kind!='fyi' OR ?) ORDER BY id LIMIT ?",
             (bounded_after, now(), int(include_quiet), bounded_limit))]
+
+    def leaf_ids(self, ident: int) -> set[int]:
+        """Walk nested digests via digest_id to find all original non-digest leaf item IDs."""
+        leaves: set[int] = set()
+        visited: set[int] = set()
+        stack = [int(ident)]
+        while stack:
+            current = stack.pop()
+            if current in visited:
+                continue
+            visited.add(current)
+            children = self.store.q("SELECT id, is_digest FROM outbox WHERE digest_id=?", (current,))
+            if not children:
+                if current != ident:
+                    leaves.add(current)
+                continue
+            for child in children:
+                cid = int(child["id"])
+                if child["is_digest"]:
+                    stack.append(cid)
+                else:
+                    leaves.add(cid)
+        return leaves
+
+    def _is_woken(self, item: dict, woken_ids: set[int]) -> bool:
+        if item["id"] in woken_ids:
+            return True
+        if item["is_digest"]:
+            leaves = self.leaf_ids(item["id"])
+            if not leaves:
+                leaves = {int(c["id"]) for c in (item.get("digest_items") or []) if isinstance(c, dict) and "id" in c}
+            if leaves:
+                resolved = {
+                    int(r["id"])
+                    for r in self.store.q("SELECT id FROM outbox WHERE state='resolved'")
+                }
+                if all(cid in woken_ids or cid in resolved for cid in leaves):
+                    return True
+        return False
+
+    def next_wake_wait(self, *, stamp: float | None = None, woken_ids: set[int] | None = None) -> float | None:
+        """Seconds until an un-woken owner outbox item is ready for proactive delivery, or None."""
+        at = now() if stamp is None else stamp
+        seen = woken_ids or set()
+        self.flush(at)
+        in_quiet = self.quiet(at)
+        soonest: float | None = None
+        for row in self.store.q("SELECT * FROM outbox WHERE state='pending' AND kind!='fyi' ORDER BY id"):
+            item = self.decode(row, stamp=at)
+            if self._is_woken(item, seen):
+                continue
+            if item["exception"] or not in_quiet:
+                wait = max(0.0, float(item["available_at"]) - at)
+            else:
+                wait = max(0.0, self.next_digest(at) - at)
+            soonest = wait if soonest is None else min(soonest, wait)
+        for row in self.store.q("SELECT * FROM outbox WHERE state='deferred' ORDER BY available_at ASC"):
+            item = self.decode(row, stamp=at)
+            if self._is_woken(item, seen):
+                continue
+            avail = float(item["available_at"])
+            # If a deferred item became stale before quiet hours started (e.g. laptop sleep),
+            # do not return 0 during quiet hours; wait until the next eligible digest window.
+            effective_at = self.next_digest(at) if (in_quiet and avail <= at) else avail
+            wait = max(0.0, effective_at - at)
+            soonest = wait if soonest is None else min(soonest, wait)
+            break
+        return soonest
+
+    def ready_unwoken(self, *, stamp: float | None = None, woken_ids: set[int] | None = None, limit: int = 5) -> list[dict]:
+        """Pending non-fyi items ready for proactive owner delivery that have not yet woken this place."""
+        at = now() if stamp is None else stamp
+        seen = woken_ids or set()
+        self.flush(at)
+        cap = max(1, min(20, limit))
+        ready = []
+        for row in self.store.q(
+            "SELECT * FROM outbox WHERE state='pending' AND kind!='fyi' AND available_at<=? ORDER BY id",
+            (at,),
+        ):
+            item = self.decode(row, stamp=at)
+            if item["notify"] and not self._is_woken(item, seen):
+                ready.append(item)
+                if len(ready) >= cap:
+                    break
+        return ready
 
     def schedule_summary(self, *, stamp: float | None = None) -> dict:
         at = now() if stamp is None else stamp
