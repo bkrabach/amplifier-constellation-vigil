@@ -213,3 +213,43 @@ def test_pruning_delivered_digests_preserves_originals_until_envelope_removed(tm
         assert outbox.get(child) is None
     finally:
         store.close()
+
+
+@run_async
+async def test_bearer_secret_accepts_pre_prefixed_bearer_header(tmp_path):
+    text, descriptor = preset("http://127.0.0.1:47910/mcp")
+    import tomllib
+    raw = tomllib.loads('[agent]\ntimezone="America/Los_Angeles"\n' + text)
+    ensure_layout(tmp_path)
+    config = Config(tmp_path, raw)
+    seen_auth = []
+
+    async def source(request):
+        seen_auth.append(request.headers.get("Authorization"))
+        value = await request.json()
+        if value["method"] == "notifications/initialized":
+            return web.Response(status=202)
+        if value["method"] == "initialize":
+            result = {"protocolVersion": "2025-06-18", "capabilities": {}}
+        elif value["method"] == "tools/list":
+            result = {"tools": [{"name": "retrieve", "annotations": {"readOnlyHint": True, "destructiveHint": False}}]}
+        else:
+            result = {"content": [{"type": "text", "text": "item-1"}], "isError": False}
+        return web.json_response({"jsonrpc": "2.0", "id": value["id"], "result": result})
+
+    app = web.Application()
+    app.router.add_post("/mcp", source)
+    store = Store(config.db_path)
+    try:
+        async with TestServer(app) as server, aiohttp.ClientSession() as http:
+            descriptor["url"] = str(server.make_url("/mcp"))
+            config.write_secret("workiq-source", json.dumps(descriptor))
+            config.write_secret("workiq-bridge-auth", "Bearer already-prefixed-token")
+            daemon = SimpleNamespace(config=config, store=store, mind=SimpleNamespace(http=http))
+            monitors = Monitors(daemon)
+            monitors.sync()
+            item = next(m for m in monitors.items if m["id"] == "workiq-inbox")
+            await monitors.run_one(item)
+            assert seen_auth and all(h == "Bearer already-prefixed-token" for h in seen_auth)
+    finally:
+        store.close()

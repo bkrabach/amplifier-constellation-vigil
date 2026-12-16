@@ -121,11 +121,12 @@ class Monitors:
         if item["tool"] not in descriptor.get("read_only_tools", []):
             raise ValueError("Tool has no operator read-only grant.")
         if descriptor.get("bearer_secret"):
-            credential = self.config.secret(descriptor["bearer_secret"])
+            credential = (self.config.secret(descriptor["bearer_secret"]) or "").strip()
             if not credential:
                 raise ValueError("Missing private source credential.")
+            auth_value = credential if credential.lower().startswith("bearer ") else "Bearer " + credential
             descriptor["headers"] = [*descriptor.get("headers", []),
-                                     {"name": "Authorization", "value": "Bearer " + credential}]
+                                     {"name": "Authorization", "value": auth_value}]
         # The exact URL and headers are read only from secrets/, never logged or stored.
         post = await _open(self.daemon.mind.http, descriptor, 60, max_bytes=512 * 1024)
         offered = await post({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
