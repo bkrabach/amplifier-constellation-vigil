@@ -74,6 +74,87 @@ Places the owner marks as rehearsal (`mind.rehearsal_places`) sit outside this t
 
 In a scripted day across two channels, a thread, direct messages, a game world and a voice call (`tests/etiquette/journey.py`), the agent carried a decision to the sub-team that needed it, recognised a linked teammate in the game, turned away a stranger, and kept a confidence when its owner asked directly.
 
+## Explicit personal/team handoffs
+
+`handoffs.py` keeps selected snapshots outside memory and commitments. It does
+not loosen `cross_space = "strict"` or search private context on a team's behalf.
+The fixed mind tool list adds `handoff_prepare`, `handoff_list`, `handoff_read`
+and `handoff_capture`; this changes long sessions' cached tool prefix once.
+Their permission identities are checked like the existing `mind_*` tools.
+The caller's token-bound `Scene`, never a tool argument, gates each call.
+
+In an owner-private foreground conversation, `handoff_prepare` accepts an exact
+team **place key** (not a fuzzy label), title, summary, and explicit lists of
+`context_items`, `redactions_applied`, `artifact_urls` and `open_questions`.
+These are text lists, not references that grant future lookups. The caller must
+select and redact the content before preparation; the redactions list describes
+what was removed, not the private originals. No automatic context collection,
+link fetching, private artifact publication or redaction guarantee is implied.
+Links are part of the reviewed snapshot; their access controls and mutable
+remote contents remain their publisher's responsibility.
+
+Preparation inserts a `personal_to_team` row with `state = pending_approval`
+and `untrusted = 0`, and an owner Outbox decision in one non-awaiting SQLite
+transaction. The card shows the complete JSON snapshot and its SHA-256, never a
+truncated preview. Oversize previews are refused with both inserts rolled back.
+The two exact choices are **Approve handoff** and **Cancel handoff**. This
+specific workflow always sets `exception = true`, so its review is prompt even
+during quiet hours or after the attention cap; arbitrary mind outbox calls still
+cannot override notification policy.
+
+Only a paired owner Outbox resolution or operator control can decide it; no mind
+tool can approve. The choice, handoff state and `decided_at` commit atomically.
+An ack alone unlocks nothing. Approval checks the card still matches its linked
+snapshot. The hash is SHA-256 over UTF-8 JSON with sorted keys, compact separators,
+no ASCII escaping and no nonfinite numbers, containing exactly `direction`,
+`target_space`, `title`, `summary` and the four text lists. List order and text are
+preserved. It detects changed stored fields, not an attacker able to rewrite both
+SQLite and its hash. Existing snapshots have no update tool: a changed proposal
+needs a new preview and decision. Resolutions are first-wins and retries cannot
+resurrect a cancelled or consumed snapshot.
+
+Only `personal_to_team`, `approved` rows with the current group's exact place key
+are readable via `list_approved_for_space` / `read_approved`. Both verify integrity
+before returning anything; malformed or changed snapshots fail closed. The team
+receives only the reviewed fields and lifecycle receipts, not private source-place
+identifiers or owner Outbox ids. `handoff_read` with `id = 0` lists that queue; a
+positive id reads one, and `consume = true` explicitly changes it to `consumed`
+with `consumed_at` in the same transaction. Consumed snapshots cannot be re-read
+or reappear in the active queue. Consumption cannot erase copies already read,
+and neither approval nor consumption grants execution/send authority or ongoing
+private memory access.
+
+In a shared foreground conversation, `handoff_capture` instead creates a
+`team_to_personal` snapshot with `source_space` taken from that Scene,
+`target_space = owner`, `state = captured` and **`untrusted = 1` always**.
+Its linked owner briefing is also untrusted, explicitly labeled as team data
+and scheduled through the normal attention budget. Summary, selected context,
+artifact URLs and open questions can surface in Unified through the existing
+paired Outbox intake; nothing sends to Slack or starts an owner turn. A capture
+cannot change owner instructions or approve a later handoff. Unknown audiences,
+other people's private DMs and unattended/background sessions cannot prepare,
+inspect, read or capture through these tools.
+
+`handoff_list` is owner-only, including pending, cancelled and captured snapshots;
+teams cannot enumerate private proposals. Operator CLI commands use the daemon's
+control-token-only `/control/handoffs` routes, not direct database writes:
+
+```sh
+vigil --home HOME handoffs list --json
+vigil --home HOME handoffs show 12 --json
+vigil --home HOME handoffs approve 12
+vigil --home HOME handoffs cancel 13
+```
+
+`GET /control/handoffs` returns `{handoffs: [...]}` (newest 50);
+`GET /control/handoffs/{id}` and
+`POST /control/handoffs/{id}/{approve|cancel}` return `{handoff: ...}`.
+The same previews are available without `--json`; `show` prints the full record.
+The linked Outbox decision is resolved by direct approve/cancel helpers too.
+After an uncertain preparation, inspect the owner list rather than silently
+creating another effect. These mechanics are exercised with isolated stores,
+real local HTTP/MCP boundaries and CLI processes, not a live fleet/model check.
+
 ## People
 
 The same human has a different handle on every surface. A new handle becomes a new person; names alone never merge two people. A link takes effect only when something can vouch for it: the owner's configuration, an owner-private session, or the person asserting it from a surface with a stronger sign-in than the one being claimed (an OS login outranks a Slack account, which outranks an offline-mode Minecraft name). Any other claim is stored for the owner to confirm with `vigil people confirm` and unlocks nothing until then. An account the owner holds can be changed only by the owner, in the configuration or in private.

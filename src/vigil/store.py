@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from collections.abc import Iterable
@@ -89,6 +90,19 @@ CREATE TABLE IF NOT EXISTS outbox(
   untrusted INTEGER NOT NULL DEFAULT 0, exception INTEGER NOT NULL DEFAULT 0,
   is_digest INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS outbox_state ON outbox(state, available_at);
+
+-- Explicit snapshots, never a grant to read the owner's underlying memory.
+CREATE TABLE IF NOT EXISTS handoffs(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  direction TEXT NOT NULL CHECK(direction IN ('personal_to_team','team_to_personal')),
+  source_space TEXT NOT NULL, target_space TEXT NOT NULL, title TEXT NOT NULL,
+  summary TEXT NOT NULL, context_json TEXT NOT NULL, redactions_json TEXT NOT NULL,
+  artifact_urls_json TEXT NOT NULL, open_questions_json TEXT NOT NULL,
+  state TEXT NOT NULL, sha256 TEXT NOT NULL, outbox_id INTEGER,
+  untrusted INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL,
+  decided_at REAL, consumed_at REAL);
+CREATE INDEX IF NOT EXISTS handoffs_target ON handoffs(target_space, direction, state, id);
+CREATE UNIQUE INDEX IF NOT EXISTS handoffs_outbox ON handoffs(outbox_id);
 """
 
 
@@ -111,6 +125,22 @@ class Store:
 
     def close(self) -> None:
         self.db.close()
+
+    @contextmanager
+    def transaction(self):
+        """One non-awaiting write boundary; nested operations join their caller."""
+        owns_transaction = not self.db.in_transaction
+        if owns_transaction:
+            self.run("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            if owns_transaction:
+                self.run("ROLLBACK")
+            raise
+        else:
+            if owns_transaction:
+                self.run("COMMIT")
 
     # ---- helpers -------------------------------------------------------------------
     def q(self, sql: str, args: Iterable[Any] = ()) -> list[sqlite3.Row]:
