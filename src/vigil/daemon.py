@@ -50,13 +50,17 @@ class Daemon:
             log.info("read again %d game turn(s) that an earlier reader had filed as direct sessions", reread)
         self.decider = Decider(config, self.store)
         self.mind = Mind(self)
-        self.outbox = Outbox(config, self.store)
+        Outbox(config, self.store)  # validate attention_budget at startup
         self.monitors = Monitors(self)
         self.links: dict[int, FrontLink] = {}
         self.started = time.time()
         self._wake = asyncio.Event()
         self._stop = asyncio.Event()
         self._model: str | None = None
+
+    @property
+    def outbox(self) -> Outbox:
+        return Outbox(self.config, self.store)
 
     def engine_model(self) -> str:
         if self._model is None:
@@ -271,7 +275,8 @@ class Daemon:
             await asyncio.sleep(20)
 
     async def _maybe_dream(self) -> None:
-        at = str(self.config.mind("dream_at", "03:30"))
+        from . import schedule
+        at = schedule.effective_dream_at(self.config, self.store)
         if at in ("", "off"):
             return
         local = local_now(self.config)

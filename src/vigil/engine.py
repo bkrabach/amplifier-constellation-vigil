@@ -163,7 +163,7 @@ DEFAULT_VERSION = "0.15.21"
 #: Mind tools that change Vigil's own memory. The engine is told it may call them
 #: without asking, since nothing outside Vigil is affected.
 MUTATING_TOOLS = ("mind_note", "mind_forget", "mind_link_identity", "mind_follow_up", "mind_cancel", "mind_delegate",
-                  "mind_commitment_save", "mind_outbox_emit")
+                  "mind_commitment_save", "mind_outbox_emit", "mind_schedule_update")
 
 #: Sibling models offered for per-session switching, by provider kind.
 SIBLINGS = {

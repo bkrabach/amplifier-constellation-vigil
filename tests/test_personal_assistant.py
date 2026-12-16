@@ -511,7 +511,7 @@ def test_mind_tools_are_fixed_and_owner_outbox_is_not_a_cross_room_escape(config
     assert all(tool["inputSchema"]["required"] for tool in PERSONAL_TOOLS)
     assert len({tool["name"] for tool in TOOLS}) == len(TOOLS)
     digest = hashlib.sha256(json.dumps(PERSONAL_TOOLS, sort_keys=True).encode()).hexdigest()
-    assert digest == "a49c02847a0e91a2f1b534e3d75407ebf0c44037c9c727b20f3b5d9af694ce09"
+    assert digest == "95187b66ef89649f1da389a8f43d9c708cefef461306dd27b9488527b486f26f"
     daemon = SimpleNamespace(config=config, store=store, memory=Memory(store, config), decider=None)
     mind = Mind(daemon)
     mind.tokens.update(owner="owner", group="group")
@@ -829,5 +829,317 @@ def test_mind_schedule_exposes_proactive_config_safely_and_outbox_list_shows_def
         group_brief, _ = compose(GROUP, memory, cfg)
         assert "Proactive schedule" not in group_brief
         assert "workiq-inbox" not in group_brief
+    finally:
+        store.close()
+
+
+def test_mind_schedule_update_bounds_live_overrides_and_reset(tmp_path, monkeypatch):
+    import vigil.outbox as outbox_mod
+    import vigil.schedule as schedule_mod
+
+    ensure_layout(tmp_path)
+    cfg = Config(tmp_path, {
+        "agent": {"name": "TestAgent", "timezone": "America/Los_Angeles"},
+        "owner": {"name": "Owner"},
+        "mind": {"dream_at": "03:30"},
+        "attention_budget": {
+            "quiet_hours_start": "20:00",
+            "quiet_hours_end": "08:00",
+            "max_interrupts_per_day": 3,
+            "briefing_times": ["08:00", "16:00"],
+        },
+        "monitors": [
+            {
+                "id": "workiq-inbox",
+                "interval_minutes": 30,
+                "timezone": "America/Los_Angeles",
+                "source_secret": "workiq-source",
+                "tool": "fetch",
+                "kind": "briefing",
+                "arguments": {"entityUrls": ["/me/mailFolders/inbox/messages"]},
+            },
+            {
+                "id": "workiq-disabled",
+                "enabled": False,
+                "interval_minutes": 30,
+                "timezone": "America/Los_Angeles",
+                "source_secret": "workiq-source",
+                "tool": "fetch",
+                "kind": "briefing",
+                "arguments": {},
+            },
+        ],
+    })
+    store = Store(cfg.db_path)
+    try:
+        tick = stamp("2026-12-16T02:35:00")  # 6:35 PM PST
+        monkeypatch.setattr(outbox_mod, "now", lambda: tick)
+        monkeypatch.setattr(schedule_mod, "now", lambda: tick)
+        store.run("INSERT INTO monitors(id,config_hash,next_run,state) VALUES(?,?,?,?)", ("workiq-inbox", "h1", tick - 10, "idle"))
+        store.run("INSERT INTO monitors(id,config_hash,next_run,state) VALUES(?,?,?,?)", ("workiq-disabled", "h2", tick - 10, "idle"))
+        outbox = Outbox(cfg, store)
+        card_id = outbox.emit("briefing", "workiq-inbox", "Overnight items", untrusted=True, coalesce_key="monitor:workiq-inbox")
+
+        kicked = []
+        memory = Memory(store, cfg)
+        daemon = SimpleNamespace(config=cfg, store=store, memory=memory, decider=None, kick=lambda: kicked.append(True))
+        mind = Mind(daemon)
+        dm_scene = Scene(session="dm", audience="dm", surface="slack", place="slack:T:D2")
+        wake_owner = Scene(session="wake", audience="owner", surface="slack", place="slack:T:D1", wake="w1")
+        reminder_owner = Scene(session="rem", audience="owner", surface="slack", place="slack:T:D1", reminder=True)
+        bg_scene = Scene(session="bg", audience="owner", surface="background", place="background:dream")
+        mind.tokens.update(owner="owner", group="group", dm="dm", bg="bg", wake="wake", rem="rem")
+        mind.scenes.update(owner=OWNER, group=GROUP, dm=dm_scene, bg=bg_scene, wake=wake_owner, rem=reminder_owner)
+
+        async def scenario():
+            try:
+                # Non-owner, non-owner DM, background, unattended wake, and reminder turns cannot mutate schedule.
+                for tok in ("group", "dm", "bg"):
+                    with pytest.raises(ToolError, match="owner-private"):
+                        await mind.call(tok, "mind_schedule_update", {"reason": "no", "dream_at": "off"})
+                for tok in ("wake", "rem"):
+                    with pytest.raises(ToolError, match="unattended wake or reminder"):
+                        await mind.call(tok, "mind_schedule_update", {"reason": "injected", "dream_at": "off"})
+
+                # Safety guardrails: cannot raise caps, touch credentials/sources, enable or reset config-disabled monitors,
+                # add unknown monitors, pass overflow/sub-5m intervals, combine reset with edits, or make briefings unreachable.
+                with pytest.raises(ToolError, match="Unsupported schedule field"):
+                    await mind.call("owner", "mind_schedule_update", {"reason": "cap", "max_interrupts_per_day": 50})
+                rejected_audit = store.one("SELECT status FROM events WHERE kind='schedule_update' ORDER BY id DESC LIMIT 1")
+                assert rejected_audit and rejected_audit["status"] == "rejected"
+                with pytest.raises(ToolError, match="Unsupported monitor field"):
+                    await mind.call("owner", "mind_schedule_update", {"reason": "src", "monitor": {"id": "workiq-inbox", "source_secret": "other"}})
+                with pytest.raises(ToolError, match="disabled in vigil.toml"):
+                    await mind.call("owner", "mind_schedule_update", {"reason": "enable", "monitor": {"id": "workiq-disabled", "paused": False}})
+                with pytest.raises(ToolError, match="disabled in vigil.toml"):
+                    await mind.call("owner", "mind_schedule_update", {"reason": "reset disabled", "reset": True, "monitor": {"id": "workiq-disabled"}})
+                with pytest.raises(ToolError, match="Unknown monitor"):
+                    await mind.call("owner", "mind_schedule_update", {"reason": "new", "monitor": {"id": "brand-new", "interval_minutes": 15}})
+                with pytest.raises(ToolError, match="between 5 and 1440"):
+                    await mind.call("owner", "mind_schedule_update", {"reason": "too fast", "monitor": {"id": "workiq-inbox", "interval_minutes": 1}})
+                with pytest.raises(ToolError, match="between 5 and 1440"):
+                    await mind.call("owner", "mind_schedule_update", {"reason": "overflow", "monitor": {"id": "workiq-inbox", "interval_minutes": 10**400}})
+                with pytest.raises(ToolError, match="cannot be combined"):
+                    await mind.call("owner", "mind_schedule_update", {"reason": "mixed", "reset": True, "dream_at": "04:00"})
+                with pytest.raises(ToolError, match="monitor must be"):
+                    await mind.call("owner", "mind_schedule_update", {"reason": "bad", "reset": True, "monitor": "workiq-inbox"})
+                with pytest.raises(ToolError, match="quiet hours"):
+                    await mind.call("owner", "mind_schedule_update", {
+                        "reason": "unreachable", "quiet_hours_start": "08:00", "quiet_hours_end": "20:00", "briefing_times": ["12:00"],
+                    })
+
+                # Valid owner-directed schedule update: adjust briefings, quiet hours, dream_at, and pause + retune monitor.
+                updated = await mind.call("owner", "mind_schedule_update", {
+                    "reason": "Owner asked for 8:30 AM briefing, 9 PM quiet hours, and hourly paused inbox monitor",
+                    "briefing_times": ["08:30", "15:30"],
+                    "quiet_hours_start": "21:00",
+                    "quiet_hours_end": "07:30",
+                    "dream_at": "04:00",
+                    "monitor": {"id": "workiq-inbox", "paused": True, "interval_minutes": 60},
+                })
+                assert kicked == [True]
+                assert updated["overrides_active"] is True
+                assert updated["attention"]["briefing_times"] == ["08:30", "15:30"]
+                assert updated["attention"]["quiet_hours_start"] == "21:00"
+                assert updated["attention"]["quiet_hours_end"] == "07:30"
+                assert updated["attention"]["max_interrupts_per_day"] == 3  # base safety cap preserved
+                assert updated["dream"]["dream_at"] == "04:00"
+                assert updated["monitors"][0]["paused"] is True
+                assert updated["monitors"][0]["state"] == "paused"
+                assert updated["monitors"][0]["interval_minutes"] == 60
+                assert updated["monitors"][0]["next_run"] is None
+                assert updated["monitors"][1]["disabled_by_config"] is True
+                assert updated["monitors"][1]["state"] == "disabled"
+
+                # Audit event recorded for the schedule change.
+                audit = store.one("SELECT status, data FROM events WHERE kind='schedule_update' ORDER BY id DESC LIMIT 1")
+                assert audit and audit["status"] == "done" and "8:30 AM" in audit["data"]
+
+                # Deferred outbox item was re-aligned to 08:30 AND its coalescing key was updated so a fresh sweep coalesces.
+                fresh_outbox = Outbox(cfg, store)
+                realigned = fresh_outbox.get(card_id)
+                assert dt.datetime.fromtimestamp(realigned["available_at"], ZoneInfo("America/Los_Angeles")).strftime("%H:%M") == "08:30"
+                second_id = fresh_outbox.emit("briefing", "workiq-inbox", "Newer overnight items", untrusted=True, coalesce_key="monitor:workiq-inbox")
+                assert second_id == card_id
+
+                # Realignment collision keeps the newest snapshot and leaves non-monitor ':window:' keys untouched.
+                non_mon = fresh_outbox.emit("briefing", "User card", "Keep me", dedup="mind:lease:window:1")
+                old_mon = store.run(
+                    "INSERT INTO outbox(created,kind,title,body,options_json,state,available_at,dedup,interrupt_day,counts_interrupt,untrusted,exception) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (tick - 100, "briefing", "workiq-inbox", "OLD SNAPSHOT", "[]", "deferred",
+                     realigned["available_at"] + 3600, "monitor:workiq-inbox:window:9999999999", "2026-12-15", 0, 1, 0),
+                )
+                newer_mon = store.run(
+                    "INSERT INTO outbox(created,kind,title,body,options_json,state,available_at,dedup,interrupt_day,counts_interrupt,untrusted,exception) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (tick, "briefing", "workiq-inbox", "NEWEST SNAPSHOT", "[]", "deferred",
+                     realigned["available_at"] + 7200, "monitor:workiq-inbox:window:9999999998", "2026-12-15", 0, 1, 0),
+                )
+                schedule_mod._realign_deferred_outbox(cfg, store, tick)
+                assert store.one("SELECT body FROM outbox WHERE id=?", (newer_mon,))["body"] == "NEWEST SNAPSHOT"
+                assert store.one("SELECT id FROM outbox WHERE id=?", (old_mon,)) is None
+                assert store.one("SELECT dedup FROM outbox WHERE id=?", (non_mon,))["dedup"] == "mind:lease:window:1"
+
+                # Paused and disabled monitors are both skipped by Monitors.run_due().
+                runner = monitors.Monitors(daemon)
+                swept = []
+                runner.run_one = AsyncMock(side_effect=lambda item: swept.append(item["id"]))
+                await runner.run_due()
+                assert swept == []
+
+                # Owner brief reflects paused + disabled state and updated schedule.
+                owner_brief, _ = compose(OWNER, memory, cfg)
+                assert "workiq-inbox [paused]" in owner_brief
+                assert "workiq-disabled [disabled]" in owner_brief
+                assert "briefings 08:30, 15:30" in owner_brief
+                assert "quiet 21:00–07:30" in owner_brief
+                assert "dream 04:00" in owner_brief
+
+                # Reset restores vigil.toml defaults cleanly.
+                restored = await mind.call("owner", "mind_schedule_update", {"reason": "Restore defaults", "reset": True})
+                assert restored["overrides_active"] is False
+                assert restored["attention"]["briefing_times"] == ["08:00", "16:00"]
+                assert restored["dream"]["dream_at"] == "03:30"
+                assert restored["monitors"][0]["paused"] is False
+                assert restored["monitors"][0]["interval_minutes"] == 30
+                assert restored["monitors"][1]["disabled_by_config"] is True
+            finally:
+                await mind.close()
+
+        asyncio.run(scenario())
+
+        # Conflicting stored override vs later vigil.toml edit falls back to base budget instead of crashing startup.
+        store.meta_set("schedule_overrides", json.dumps({"attention_budget": {"briefing_times": ["22:00"]}}))
+        fallback = Outbox(cfg, store)
+        assert fallback.times == ["08:00", "16:00"]
+    finally:
+        store.close()
+
+
+def test_owner_private_self_wakeups_cover_owner_followups_commitments_and_outbox_once(tmp_path, monkeypatch):
+    import vigil.mind as mind_mod
+    import vigil.outbox as outbox_mod
+
+    ensure_layout(tmp_path)
+    cfg = Config(tmp_path, {
+        "agent": {"name": "TestAgent", "timezone": "America/Los_Angeles"},
+        "owner": {"name": "Owner"},
+        "mind": {"dream_at": "off"},
+        "attention_budget": {
+            "quiet_hours_start": "20:00",
+            "quiet_hours_end": "08:00",
+            "max_interrupts_per_day": 3,
+            "briefing_times": ["08:00", "16:00"],
+        },
+    })
+    store = Store(cfg.db_path)
+    try:
+        tick = stamp("2026-12-16T02:30:00")  # 6:30 PM PST (outside quiet hours)
+        monkeypatch.setattr(outbox_mod, "now", lambda: tick)
+        monkeypatch.setattr(mind_mod, "now", lambda: tick)
+
+        memory = Memory(store, cfg)
+        daemon = SimpleNamespace(config=cfg, store=store, memory=memory, decider=None)
+        mind = Mind(daemon)
+        slack_owner = Scene(session="s-owner", audience="owner", surface="slack", place="slack:T:D1")
+        slack_group = Scene(session="s-group", audience="group", surface="slack", place="slack:T:C1")
+
+        # 1. Owner-scoped follow-up arms a wake in owner-private DM, never in a group channel.
+        memory.thought_add(slack_owner, "followup", "Check in with the owner", due=tick + 1800, scope="owner")
+        assert 1795 <= (mind._next_wake(slack_owner) or 0) <= 1805
+        assert mind._next_wake(slack_group) is None
+        store.run("DELETE FROM thoughts")
+
+        # 2. Group-scoped commitments never wake owner DM; owner commitments >20 ordered by next_check_at DO wake
+        #    and hold during quiet hours.
+        commitments.save(store, slack_group, {"title": "Team item", "audience_scope": f"place:{slack_group.place}", "next_check_at": tick + 60})
+        assert mind._next_wake(slack_owner) is None
+        for i in range(25):
+            commitments.save(store, slack_owner, {"title": f"Later item {i}", "due_at": tick + 100 + i})
+        soon = commitments.save(store, slack_owner, {"title": "Renew app consent", "next_check_at": tick + 900})
+        assert 895 <= (mind._next_wake(slack_owner) or 0) <= 905
+
+        tick = tick + 905  # commitment check-in is now due (6:45 PM PST)
+        outbox_due, commitments_due = mind._owner_wake_due(slack_owner)
+        assert outbox_due == []
+        assert [c["id"] for c in commitments_due] == [soon["id"]]
+
+        # During quiet hours (9:00 PM PST), a due commitment check-in waits until 08:00 AM PST instead of waking at night.
+        tick = stamp("2026-12-16T05:00:00")  # 9:00 PM PST
+        assert mind._owner_wake_due(slack_owner) == ([], [])
+        quiet_wait = mind._next_wake(slack_owner)
+        assert quiet_wait is not None and quiet_wait >= 10 * 3600
+
+        # Back outside quiet hours -> mark seen -> no re-wake loop until next_check_at changes.
+        tick = stamp("2026-12-16T16:05:00")  # 8:05 AM PST
+        outbox_due, commitments_due = mind._owner_wake_due(slack_owner)
+        assert [c["id"] for c in commitments_due] == [soon["id"]]
+        mind._mark_owner_wake_seen(slack_owner, outbox_due, commitments_due)
+        assert mind._owner_wake_due(slack_owner) == ([], [])
+        assert mind._next_wake(slack_owner) is None
+        # Out-of-range millisecond next_check_at never crashes owner wake checks.
+        commitments.save(store, slack_owner, {"title": "Bad ms timestamp", "next_check_at": 1797388500000})
+        assert mind._next_wake(slack_owner) is None
+        assert mind._owner_wake_due(slack_owner) == ([], [])
+        store.run("DELETE FROM commitments")
+
+        # 3. Stale deferred outbox row during quiet hours waits until next digest (never returns 0 in quiet hours).
+        tick = stamp("2026-12-15T23:00:00")  # 3:00 PM PST -> deferred to 4:00 PM PST
+        outbox = Outbox(cfg, store)
+        outbox.emit("briefing", "workiq-inbox", "Afternoon inbox items", untrusted=True, stamp=tick)
+        # Laptop slept past 4:00 PM until 9:00 PM PST (quiet hours); available_at is stale in the past.
+        tick = stamp("2026-12-16T05:00:00")  # 9:00 PM PST
+        stale_wait = mind._next_wake(slack_owner)
+        assert stale_wait is not None and stale_wait >= 10 * 3600  # waits for 08:00 AM, NOT 0
+        assert mind._owner_wake_due(slack_owner) == ([], [])
+
+        # 4. Sustained 5-day multi-day re-digest anti-loop: Day 1 digest wakes once; un-acked re-digests
+        #    on Days 2, 3, 4, and 5 never wake again!
+        tick = stamp("2026-12-16T16:01:00")  # Day 1 8:01 AM PST
+        outbox_due, commitments_due = mind._owner_wake_due(slack_owner)
+        assert len(outbox_due) == 1 and outbox_due[0]["title"] == "Your attention digest"
+        mind._mark_owner_wake_seen(slack_owner, outbox_due, commitments_due)
+        assert mind._owner_wake_due(slack_owner) == ([], [])
+
+        for day in range(17, 21):  # Days 2..5
+            tick = stamp(f"2026-12-{day}T05:00:00")  # 9:00 PM PST quiet flush re-defers pending digest
+            Outbox(cfg, store).flush(tick)
+            tick = stamp(f"2026-12-{day}T16:01:00")  # 8:01 AM PST morning flush mints nested digest
+            assert mind._owner_wake_due(slack_owner) == ([], []), f"re-woke on Dec {day}"
+            assert mind._next_wake(slack_owner) is None, f"next_wake armed on Dec {day}"
+
+        # Resolving a child inside an un-acked digest + pruning via another wake must never re-wake the digest.
+        child_id = outbox_due[0]["digest_items"][0]["id"]
+        Outbox(cfg, store).transition(child_id, "resolve", {"choice": "done"})
+        unrelated = Outbox(cfg, store).emit("interrupt", "Unrelated", "Triggers prune", exception=True, stamp=tick)
+        due_u, _ = mind._owner_wake_due(slack_owner)
+        assert [i["id"] for i in due_u] == [unrelated]
+        mind._mark_owner_wake_seen(slack_owner, due_u, [])
+        tick = stamp("2026-12-21T05:00:00")
+        Outbox(cfg, store).flush(tick)
+        tick = stamp("2026-12-21T16:01:00")
+        assert mind._owner_wake_due(slack_owner) == ([], [])
+        assert mind._next_wake(slack_owner) is None
+
+        # 5. >200 newer woken items never evict an older still-pending exception interrupt,
+        #    and >40 woken pending rows never starve a newer pending item.
+        store.run("DELETE FROM outbox")
+        store.run("DELETE FROM meta WHERE key LIKE 'wake-outbox-ids:%'")
+        tick = stamp("2026-12-22T18:00:00")  # 10:00 AM PST
+        outbox = Outbox(cfg, store)
+        old_exc = outbox.emit("interrupt", "Old urgent", "Keep suppressed once seen", exception=True, stamp=tick)
+        due_old, _ = mind._owner_wake_due(slack_owner)
+        assert [i["id"] for i in due_old] == [old_exc]
+        mind._mark_owner_wake_seen(slack_owner, due_old, [])
+
+        for n in range(205):
+            ident = outbox.emit("interrupt", f"Item {n}", "Body", exception=True, stamp=tick)
+            mind._mark_owner_wake_seen(slack_owner, [{"id": ident, "is_digest": False}], [])
+        # Old exception interrupt is still suppressed (not evicted by rank), while a fresh #206 still wakes!
+        assert mind._owner_wake_due(slack_owner) == ([], [])
+        newest = outbox.emit("interrupt", "Fresh #206", "Wake me", exception=True, stamp=tick)
+        due_new, _ = mind._owner_wake_due(slack_owner)
+        assert [i["id"] for i in due_new] == [newest]
     finally:
         store.close()

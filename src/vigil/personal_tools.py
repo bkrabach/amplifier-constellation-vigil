@@ -42,7 +42,7 @@ TOOLS = [
     },
     {
         "name": "mind_schedule",
-        "description": "Only in an owner-private conversation: inspect your Vigil daemon's proactive schedule and status — configured source monitors (cadence, last check, next run, last status/error), attention budget (quiet hours, briefing times, daily interrupt cap/usage), nightly memory consolidation (dream_at), staged outbox counts, and wake refusals. Read-only; never exposes secrets.",
+        "description": "Only in an owner-private conversation: inspect your Vigil daemon's proactive schedule and status — configured source monitors (cadence, paused state, last check, next run, last status/error), attention budget (quiet hours, briefing times, daily interrupt cap/usage), nightly memory consolidation (dream_at), staged outbox counts, and wake refusals. Read-only; never exposes secrets.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -52,5 +52,34 @@ TOOLS = [
             "additionalProperties": False,
         },
         "annotations": {"readOnlyHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "mind_schedule_update",
+        "description": "Only in an owner-private conversation when the owner asks: update Vigil's bounded schedule overrides — briefing_times (1-8 HH:MM), quiet_hours_start/quiet_hours_end (HH:MM), dream_at (HH:MM or 'off'), or pause/resume/retune an existing monitor (interval_minutes 5-1440 or daily_at HH:MM). Set reset=true to restore vigil.toml defaults. Cannot add monitors, change credentials/sources, or raise max_interrupts_per_day.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "reason": {"type": "string", "description": "Short reason describing the owner's request."},
+                "briefing_times": {"type": "array", "items": {"type": "string"}},
+                "quiet_hours_start": {"type": "string"},
+                "quiet_hours_end": {"type": "string"},
+                "dream_at": {"type": "string"},
+                "monitor": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "paused": {"type": "boolean"},
+                        "interval_minutes": {"type": "number", "minimum": 5, "maximum": 1440},
+                        "daily_at": {"type": "string"},
+                    },
+                    "required": ["id"],
+                    "additionalProperties": False,
+                },
+                "reset": {"type": "boolean"},
+            },
+            "required": ["reason"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
     },
 ]
