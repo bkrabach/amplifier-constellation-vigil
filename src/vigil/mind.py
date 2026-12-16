@@ -217,13 +217,13 @@ SPEECH_TOOLS = {"minecraft": ("minecraft", frozenset({"chat", "tell"}))}
 #: connector's tool server starts with, the tool, and whether the tool is newer than
 #: some versions of the connector. A newer one is looked for before it is relied on,
 #: and may be called outside a turn in that conversation.
-WAKE_TOOLS = {"slack": ("slack", "slack_follow_up", False), "minecraft": ("minecraft", "follow_up", True)}
+WAKE_TOOLS = {"slack": ("slack", "slack_follow_up", True), "minecraft": ("minecraft", "follow_up", True)}
 #: A wake tool that keeps no time: asked, the connector sends the conversation one
 #: prompt at once, and Vigil keeps the time. It is used where a connector's tool
 #: server lists it. The game connector plans nothing since its PR 162, and this is
 #: the shape agreed with its owner: `wake({id, note})`, answered `{queued, id}`, the
 #: same answer and no second prompt for an id it has seen.
-WAKE_NOW = {"minecraft": "wake"}
+WAKE_NOW = {"minecraft": "wake", "slack": "wake"}
 #: The note sent with such a request. The connector shows it to the agent in the prompt.
 WAKE_NOTE = "Something you are holding for this conversation is due."
 #: The request Vigil last made of such a tool for a place: its id, when, and whether
@@ -271,20 +271,28 @@ def refusal_words(result: dict[str, Any]) -> str:
     return clip(" ".join(words) or (json.dumps(structured) if structured else "refused"), 160)
 
 
-def wake_answer(result: dict[str, Any]) -> str:
-    """What a connector's answer to a `WAKE_NOW` request establishes: "queued" (it will
-    send the prompt, or has), "refused" (it said `queued: false`: it has not sent one for
-    this id and will not), or "unknown". An error that does not say so explicitly is
-    unknown: the request may have been admitted before whatever failed."""
+def wake_answer(result: dict[str, Any], expected_id: str | None = None) -> str:
+    """What a connector's answer to a `WAKE_NOW` request establishes: "queued" (it answered
+    without refusal or error), "refused" (it explicitly said `queued: false` for this exact
+    string id — even alongside `isError: true` — so it has not sent a prompt and will not),
+    or "unknown" (an error without explicit refusal, or a missing/mismatched/non-string id
+    when `expected_id` is supplied)."""
     said = [result.get("structuredContent")]
     for part in result.get("content") or []:
         try:
             said.append(json.loads(part.get("text") if isinstance(part, dict) else ""))
         except (TypeError, ValueError):
             pass
-    queued = next((one["queued"] for one in said if isinstance(one, dict) and isinstance(one.get("queued"), bool)), None)
-    if queued is False:
-        return "refused"
+    entry = next((one for one in said if isinstance(one, dict) and isinstance(one.get("queued"), bool)), None)
+    if entry is not None:
+        if expected_id is not None:
+            raw_id = entry.get("id")
+            if "id" in entry and (not isinstance(raw_id, str) or raw_id != expected_id):
+                return "unknown"
+            if entry["queued"] is False and (not isinstance(raw_id, str) or raw_id != expected_id):
+                return "unknown"
+        if entry["queued"] is False:
+            return "refused"
     return "unknown" if result.get("isError") else "queued"
 
 
@@ -388,6 +396,9 @@ class Mind:
         self.quiet_hops: dict[str, int] = {}
         #: The wake tool a connector's tool server offers ("" for none), and when it was asked.
         self.wake_offered: dict[str, tuple[str, float]] = {}
+        #: Last failed tool-list probe timestamp, keyed like `wake_offered`, kept separate so
+        #: transient errors do not overwrite a known or fallback wake tool.
+        self.wake_probe_failed: dict[str, float] = {}
         #: A place the owner has just sent work to, to be woken once the tool call returns.
         self.wake_target: tuple[str, Scene] | None = None
         #: Wake-up turns in a row, per place, that left what they surfaced undelivered.
@@ -467,7 +478,10 @@ class Mind:
             for server in client_servers:
                 # A connector that sets a session up again may have been updated or given a
                 # new credential: what its tool server offered before is asked again.
-                self.wake_offered.pop(str(server.get("url") or ""), None)
+                url = str(server.get("url") or "")
+                for store_map in (self.wake_offered, getattr(self, "wake_probe_failed", {})):
+                    for key in [k for k in store_map if k == url or k.startswith(url + "|")]:
+                        store_map.pop(key, None)
             if isinstance(result, dict) and isinstance(result.get("configOptions"), list):
                 self.options[sid] = result["configOptions"]
             self.store.session_touch(sid, runtime=link.runtime.spec.name)
@@ -633,6 +647,9 @@ class Mind:
                     and all(owner_work_seen(thought) for thought in self.memory.thoughts_due(scene))
                     and not owner_outbox_due and not owner_commitments_due):
                 # Our own wake-up, and nothing is ready: answer it without a model call.
+                if scene.mode == "wake":
+                    # Back off before tending asks again so a quiet WAKE_NOW cannot spin.
+                    self.store.meta_set(f"wake:{scene.place}", str(now() + 300))
                 await self._arm_wake(sid, scene, None)
                 self.store.event_finish(event, "done", {"wake": "quiet"})
                 return {"stopReason": "end_turn", "_meta": {VIGIL_META: {"wake": "quiet"}}}
@@ -987,10 +1004,37 @@ class Mind:
             json.dump(self._saved_wakes(), out)
         os.replace(scratch, folder / WAKE_SERVERS)
 
+    def _slack_tendable(self, scene: Scene) -> bool:
+        """Slack `wake` is scoped to top-level human turns in owner DMs or group channels.
+        Threads, non-owner DMs, and bot-triggered turns keep using `slack_follow_up`."""
+        return (
+            scene.surface == "slack"
+            and not scene.thread
+            and scene.audience in ("owner", "group")
+            and not (scene.actor and scene.actor.is_agent)
+        )
+
+    def _wake_offer_key(self, server: dict[str, Any], scene: Scene) -> str:
+        url = str(server.get("url") or "")
+        return f"{url}|{scene.place}" if scene.surface == "slack" and scene.place else url
+
     def _remember_wake(self, sid: str, scene: Scene, server: dict[str, Any], tool: str) -> None:
         """Keep a place's tool server for after a restart, when its tool may be called
-        from outside a turn. Only the public conversation of the place is kept."""
-        entry = {"session": sid, "surface": scene.surface, "label": scene.place_label, "server": server, "tool": tool}
+        from outside a turn. Only top-level human turns of eligible audiences are kept."""
+        if scene.surface == "slack":
+            if scene.thread or (scene.actor and scene.actor.is_agent):
+                return
+            if scene.audience not in ("owner", "group"):
+                self._forget_wake(scene.place)
+                return
+        entry = {
+            "session": sid,
+            "surface": scene.surface,
+            "label": scene.place_label,
+            "audience": scene.audience,
+            "server": server,
+            "tool": tool,
+        }
         if scene.place and self._saved_wakes().get(scene.place) != entry:
             self._saved_wakes()[scene.place] = entry
             self._save_wakes()
@@ -1014,10 +1058,19 @@ class Mind:
         servers = (getattr(self, "servers", None) or {}).get(sid) or []
         server = next((s for s in servers if str(s.get("name", "")).startswith(prefix) and s.get("url")), None)
         if server is not None and newer:
-            tool = (getattr(self, "wake_offered", None) or {}).get(server["url"], ("", 0.0))[0]
-            if not tool:
-                return None  # this session's connector does not have one
+            if scene.surface == "slack" and not self._slack_tendable(scene):
+                return (server, tool)  # threads, non-owner DMs, bot triggers use slack_follow_up
+            offered_map = getattr(self, "wake_offered", None) or {}
+            offer_key = self._wake_offer_key(server, scene)
+            if offer_key in offered_map:
+                tool = offered_map[offer_key][0]
+                if not tool:
+                    return None  # this session's connector does not have one
+            elif scene.surface != "slack":
+                return None  # wait for probe on connectors that may lack any wake tool
         if server is None and newer:
+            if scene.surface == "slack" and not self._slack_tendable(scene):
+                return None
             # No session of this place is attached, as after a restart: the server the
             # tool was last found on, and the tool found there.
             saved = self._saved_wakes().get(scene.place)
@@ -1027,25 +1080,36 @@ class Mind:
 
     async def _probe_wake(self, sid: str, scene: Scene) -> None:
         """Ask a connector whether it has a wake tool that some of its versions lack.
-        Asked once per server, and again every ten minutes while the answer is no, so
-        an upgraded connector is noticed without a restart here."""
+        Asked once per server/place, and again every ten minutes while the preferred
+        tool is absent, so an upgraded connector is noticed without a restart here."""
         spec = WAKE_TOOLS.get(scene.surface)
         if spec is None or not spec[2]:
+            return
+        if scene.surface == "slack" and not self._slack_tendable(scene):
             return
         server = next((s for s in self.servers.get(sid) or [] if str(s.get("name", "")).startswith(spec[0]) and s.get("url")), None)
         if server is None:
             return
-        offered, asked = self.wake_offered.get(server["url"], ("", 0.0))
-        if not offered and now() - asked >= 600:
+        preferred = WAKE_NOW.get(scene.surface)
+        offer_key = self._wake_offer_key(server, scene)
+        offered, asked = self.wake_offered.get(offer_key, ("", 0.0))
+        failed_at = getattr(self, "wake_probe_failed", {}).get(offer_key, 0.0)
+        last_attempt = max(asked, failed_at)
+        if (not offered or (preferred and offered != preferred)) and now() - last_attempt >= 600:
             try:
                 listed = await list_tools(self.http, server, timeout=3.0)
-                offered = next((name for name in (WAKE_NOW.get(scene.surface), spec[1]) if name and name in listed), "")
+                offered = next((name for name in (preferred, spec[1]) if name and name in listed), "")
+                self.wake_offered[offer_key] = (offered, now())
+                if hasattr(self, "wake_probe_failed"):
+                    self.wake_probe_failed.pop(offer_key, None)
                 if not offered:
                     self._wake_gone(scene.place)  # the server answered, and no such tool is on it
             except Exception as error:
                 log.info("could not ask %s for its tools: %s", scene.surface, error)
-            self.wake_offered[server["url"]] = (offered, now())
-        if offered and self._wake_tool(sid, scene, held=True):
+                if hasattr(self, "wake_probe_failed"):
+                    self.wake_probe_failed[offer_key] = now()
+        can_remember = offered and (scene.surface != "slack" or offered == preferred)
+        if can_remember and self._wake_tool(sid, scene, held=True):
             # Kept during a hold too, so that releasing it needs no further turn there.
             self._remember_wake(sid, scene, server, offered)
 
@@ -1147,7 +1211,7 @@ class Mind:
                 # The connector's credential changed. The descriptor this session was given
                 # is no use until the connector loads the session again with a new one.
                 self._forget_wake(scene.place)
-                self.wake_offered[server["url"]] = ("", now())
+                self.wake_offered[self._wake_offer_key(server, scene)] = ("", now())
             elif tending:
                 # A refusal or an unreachable connector: look again after a while, not on
                 # every pass, and less often while the answer stays the same. Half an hour
@@ -1166,7 +1230,7 @@ class Mind:
                 return False
         except Exception:
             return False  # it cannot be asked just now: keep the failure, and try again later
-        self.wake_offered[server["url"]] = ("", now())
+        self.wake_offered[self._wake_offer_key(server, scene)] = ("", now())
         self._wake_gone(scene.place)
         return True
 
@@ -1202,10 +1266,32 @@ class Mind:
         else:
             scene.wake = None
 
-    def _wake_due(self, scene: Scene) -> list[int]:
+    def _wake_due(self, scene: Scene) -> list[int | str]:
         """The ids of what a wake-up in this conversation could deliver now (see `_next_wake`)."""
-        return sorted(thought["id"] for thought in self.memory.thoughts_pending(scene.place)
-                      if thought["scope"] == "here" and not owner_work_seen(thought) and audience_fits(thought["audience"], scene.audience) and thought["due"] <= now())
+        at = now()
+        due: list[int | str] = sorted(
+            thought["id"] for thought in self.memory.thoughts_pending(scene.place)
+            if thought["scope"] == "here" and not owner_work_seen(thought) and audience_fits(thought["audience"], scene.audience) and thought["due"] <= at
+        )
+        if scene.audience == "owner" and scene.surface != "background":
+            due.extend(sorted(
+                thought["id"] for thought in self.memory.thoughts_pending()
+                if thought["scope"] == "owner" and not owner_work_seen(thought) and thought["due"] <= at
+            ))
+            outbox_due, commitments_due = self._owner_wake_due(scene)
+            if outbox_due:
+                outbox = Outbox(self.config, self.store)
+                leaf_ids: set[int] = set()
+                for item in outbox_due:
+                    ident = int(item["id"])
+                    if item.get("is_digest"):
+                        leaf_ids.update(outbox.leaf_ids(ident) or {ident})
+                    else:
+                        leaf_ids.add(ident)
+                due.extend(f"outbox:{item_id}" for item_id in sorted(leaf_ids))
+            if commitments_due:
+                due.extend(sorted(f"commitment:{item['id']}" for item in commitments_due))
+        return due
 
     async def _ask_wake(self, scene: Scene, turn: Turn | None, server: dict[str, Any], tool: str, between: bool) -> bool:
         """`_arm_wake` for a connector whose tool keeps no time (`WAKE_NOW`). Vigil keeps
@@ -1247,6 +1333,8 @@ class Mind:
         if wait > 0 or now() < not_before:
             return True  # not yet
         due = self._wake_due(scene)
+        if not due:
+            return False
         ident, state = str(asked.get("id") or ""), asked.get("state")
         earlier = [one for one in asked.get("open") or [] if isinstance(one, str)]
         repeat = bool(ident) and state in ("queued", "unknown")
@@ -1267,7 +1355,7 @@ class Mind:
         reason = None
         try:
             result = await call_tool(self.http, server, tool, {"id": ident, "note": WAKE_NOTE}, timeout=5.0)
-            answer = wake_answer(result)
+            answer = wake_answer(result, expected_id=ident)
             if answer != "queued":
                 reason = refusal_words(result)
         except Exception as error:
@@ -1284,7 +1372,7 @@ class Mind:
                 # The connector's credential changed. The descriptor this session was given
                 # is no use until the connector loads the session again with a new one.
                 self._forget_wake(scene.place)
-                self.wake_offered[server["url"]] = ("", now())
+                self.wake_offered[self._wake_offer_key(server, scene)] = ("", now())
         if self._wake_asked(scene.place).get("id") != ident:
             return True  # its prompt has already come: the answer no longer matters
         if answer == "queued":
@@ -1328,13 +1416,25 @@ class Mind:
             # which experience it is; the kept surface can be an older reader's mistake.
             surface = next((name for name, spec in WAKE_TOOLS.items() if spec[2] and any(str(s.get("name", "")).startswith(spec[0]) and s.get("url") for s in servers)), None)
             row = self.store.session(sid) if surface and sid not in self.turns else None
-            if row and row["place"] and row["audience"] == "group":
-                await self._probe_wake(sid, Scene(session=sid, surface=surface, place=row["place"], place_label=row["place_label"] or "", audience="group"))
+            allowed_audiences = ("group",) if surface == "minecraft" else ("group", "owner")
+            if (
+                row
+                and row["place"]
+                and row["audience"] in allowed_audiences
+                and (surface != "slack" or (not (row["thread"] or "") and row["place"] not in self._saved_wakes()))
+            ):
+                await self._probe_wake(sid, Scene(session=sid, surface=surface, place=row["place"], place_label=row["place_label"] or "", thread=row["thread"] or "", audience=row["audience"]))
         for place, saved in list(self._saved_wakes().items()):
             sid = str(saved.get("session") or "")
             if sid in self.turns:
                 continue  # a turn is running there, and its end sets what is needed
-            scene = Scene(session=sid, surface=str(saved.get("surface") or ""), place=place, place_label=str(saved.get("label") or ""), audience="group")
+            scene = Scene(
+                session=sid,
+                surface=str(saved.get("surface") or ""),
+                place=place,
+                place_label=str(saved.get("label") or ""),
+                audience=str(saved.get("audience") or "group"),
+            )
             await self._arm_wake(sid, scene, None, outside=True, tending=True)
 
     async def _wake_elsewhere(self) -> str:

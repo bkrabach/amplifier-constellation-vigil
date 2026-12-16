@@ -1143,3 +1143,170 @@ def test_owner_private_self_wakeups_cover_owner_followups_commitments_and_outbox
         assert [i["id"] for i in due_new] == [newest]
     finally:
         store.close()
+
+
+def test_slack_wake_now_probe_idle_owner_dm_and_arrival(tmp_path, monkeypatch):
+    import json
+    import vigil.mind as mind_mod
+    import vigil.outbox as outbox_mod
+    from vigil import surfaces
+    from vigil.memory import Memory
+    from vigil.mind import Mind
+    from vigil.surfaces import Scene
+
+    ensure_layout(tmp_path)
+    cfg = Config(tmp_path, {
+        "agent": {"name": "TestAgent", "timezone": "America/Los_Angeles"},
+        "owner": {"name": "Owner"},
+        "attention_budget": {
+            "quiet_hours_start": "21:00",
+            "quiet_hours_end": "06:00",
+            "max_interrupts_per_day": 3,
+            "briefing_times": ["06:00", "16:00"],
+        },
+    })
+    store = Store(cfg.db_path)
+    try:
+        tick = stamp("2026-12-16T18:00:00")  # 10:00 AM PST (active hours)
+        monkeypatch.setattr(mind_mod, "now", lambda: tick)
+        monkeypatch.setattr(outbox_mod, "now", lambda: tick)
+
+        # 1. surfaces._slack recognizes agent_wake payload cleanly.
+        payload = {
+            "conversation": {"workspace": "T1", "channel": "D1", "thread": ""},
+            "your_slack_user_id": "UBOT",
+            "trigger": {"sender": "UOWNER", "bot": False, "text": "hi", "ts": "100.1"},
+            "agent_wake": {"source": "agent_wake", "id": "vigil-abc123", "note": "due"},
+            "history": [],
+        }
+        parsed = surfaces.read("s1", [{"type": "text", "text": "Slack conversation delivery.\nLatest conversation projection:\n" + json.dumps(payload)}], {})
+        assert parsed.surface == "slack"
+        assert parsed.place == "slack:T1:D1"
+        assert parsed.mode == "wake"
+        assert parsed.reminder is True
+        assert parsed.wake == "vigil-abc123"
+
+        # 2. _probe_wake selects `wake` over `slack_follow_up`, persists top-level owner DM
+        #    (with audience="owner"), and ignores thread-scoped Slack grants.
+        offered_tools = ["slack_follow_up", "wake"]
+        calls: list[tuple[str, dict]] = []
+
+        async def fake_list(http, server, timeout=3.0):
+            return list(offered_tools)
+
+        async def fake_call(http, server, name, args, timeout=5.0):
+            calls.append((name, dict(args)))
+            return {"structuredContent": {"queued": True, "id": args["id"]}}
+
+        monkeypatch.setattr(mind_mod, "list_tools", fake_list)
+        monkeypatch.setattr(mind_mod, "call_tool", fake_call)
+
+        from types import SimpleNamespace
+        mind = Mind(SimpleNamespace(config=cfg, store=store, memory=Memory(store, cfg), decider=None, runtime=None, bridge=None))
+        mind._http = object()
+        server = {
+            "name": "slack_conversations",
+            "url": "http://127.0.0.1:19991/context/mcp",
+            "headers": [{"name": "Authorization", "value": "Bearer tok-top"}],
+        }
+        thread_server = {
+            "name": "slack_conversations",
+            "url": "http://127.0.0.1:19991/context/mcp",
+            "headers": [{"name": "Authorization", "value": "Bearer tok-thread"}],
+        }
+        owner_dm = Scene(session="s-top", surface="slack", place="slack:T1:D1", place_label="a Slack direct message", thread="", audience="owner")
+        owner_thread = Scene(session="s-thr", surface="slack", place="slack:T1:D1", place_label="a Slack direct message", thread="100.1", audience="owner")
+        mind.servers["s-top"] = [server]
+        mind.servers["s-thr"] = [thread_server]
+
+        asyncio.run(mind._probe_wake("s-top", owner_dm))
+        asyncio.run(mind._probe_wake("s-thr", owner_thread))
+        saved = mind._saved_wakes().get("slack:T1:D1")
+        assert saved is not None
+        assert saved["tool"] == "wake"
+        assert saved["audience"] == "owner"
+        assert saved["server"]["headers"][0]["value"] == "Bearer tok-top"  # thread never overwrote main DM!
+
+        # 3. After restart (no attached session), tend_wakes wakes idle owner DM ONCE on due outbox item.
+        mind.servers.clear()
+        Outbox(cfg, store).emit("interrupt", "Urgent monitor alert", "Check inbox", stamp=tick)
+        asyncio.run(mind.tend_wakes())
+        assert len(calls) == 1
+        assert calls[0][0] == "wake"
+        wake_id = calls[0][1]["id"]
+        assert wake_id.startswith("vigil-")
+
+        # Tending again while queued must not duplicate the wake.
+        asyncio.run(mind.tend_wakes())
+        assert len(calls) == 1
+
+        # Arrival clears wake-asked and keeps mind_schedule_update blocked on unattended wake turn.
+        arriving = Scene(session="s-top", surface="slack", place="slack:T1:D1", audience="owner", mode="wake", reminder=True, wake=wake_id)
+        mind._wake_arrived(arriving)
+        assert arriving.wake == wake_id
+        assert mind._wake_asked("slack:T1:D1") == {}
+        mind.tokens["tok"] = "s-top"
+        mind.scenes["s-top"] = arriving
+        with pytest.raises(mind_mod.ToolError, match="interactive turn"):
+            asyncio.run(mind.call("tok", "mind_schedule_update", {"quiet_hours_start": "22:00"}))
+
+        # 4. Older Slack connector without `wake` falls back to `slack_follow_up` and does not persist to wake-servers.json.
+        offered_tools[:] = ["slack_follow_up"]
+        mind.wake_offered.clear()
+        mind._forget_wake("slack:T1:D1")
+        mind.servers["s-old"] = [{"name": "slack_conversations", "url": "http://127.0.0.1:19992/context/mcp"}]
+        old_dm = Scene(session="s-old", surface="slack", place="slack:T1:D2", audience="owner")
+        asyncio.run(mind._probe_wake("s-old", old_dm))
+        found = mind._wake_tool("s-old", old_dm)
+        assert found is not None and found[1] == "slack_follow_up"
+        assert "slack:T1:D2" not in mind._saved_wakes()
+
+        # 5. Transient probe error preserves Slack legacy fallback instead of caching absence.
+        async def failing_list(http, server, timeout=3.0):
+            raise RuntimeError("transient network blip")
+
+        monkeypatch.setattr(mind_mod, "list_tools", failing_list)
+        mind.servers["s-err"] = [{"name": "slack_conversations", "url": "http://127.0.0.1:19993/context/mcp"}]
+        err_dm = Scene(session="s-err", surface="slack", place="slack:T1:D3", audience="owner")
+        asyncio.run(mind._probe_wake("s-err", err_dm))
+        fallback = mind._wake_tool("s-err", err_dm)
+        assert fallback is not None and fallback[1] == "slack_follow_up"
+
+        # 6. wake_answer verifies matching id when supplied (including explicit refusals)
+        #    and preserves queued/refused semantics.
+        assert mind_mod.wake_answer({"structuredContent": {"queued": True, "id": "vigil-1"}}, expected_id="vigil-1") == "queued"
+        assert mind_mod.wake_answer({"structuredContent": {"queued": True, "id": "vigil-other"}}, expected_id="vigil-1") == "unknown"
+        assert mind_mod.wake_answer({"structuredContent": {"queued": False, "id": "vigil-1"}}, expected_id="vigil-1") == "refused"
+        assert mind_mod.wake_answer({"structuredContent": {"queued": False}}, expected_id="vigil-1") == "unknown"
+
+        # 7. Slack non-owner DMs, threads, and bot-triggered turns keep using `slack_follow_up`
+        #    and never overwrite a saved top-level descriptor.
+        from vigil.surfaces import Who
+        offered_tools[:] = ["slack_follow_up", "wake"]
+        monkeypatch.setattr(mind_mod, "list_tools", fake_list)
+        mind.wake_offered.clear()
+        mind.servers["s-chan"] = [server]
+        group_scene = Scene(session="s-chan", surface="slack", place="slack:T1:C1", audience="group", actor=Who("slack:T1", "U2", "Human", False))
+        asyncio.run(mind._probe_wake("s-chan", group_scene))
+        assert mind._wake_tool("s-chan", group_scene)[1] == "wake"
+
+        # Thread in same channel still uses slack_follow_up (not top-level wake).
+        thread_scene = Scene(session="s-chan", surface="slack", place="slack:T1:C1", thread="100.1", audience="group", actor=Who("slack:T1", "U2", "Human", False))
+        assert mind._wake_tool("s-chan", thread_scene)[1] == "slack_follow_up"
+
+        # Non-owner DM uses slack_follow_up (never left untended with wake).
+        peer_dm = Scene(session="s-peer", surface="slack", place="slack:T1:D9", audience="dm", actor=Who("slack:T1", "U9", "Peer", False))
+        mind.servers["s-peer"] = [server]
+        asyncio.run(mind._probe_wake("s-peer", peer_dm))
+        assert mind._wake_tool("s-peer", peer_dm)[1] == "slack_follow_up"
+        assert "slack:T1:D9" not in mind._saved_wakes()
+
+        # Bot-triggered turn in group channel uses slack_follow_up and does NOT overwrite saved descriptor.
+        bot_server = {"name": "slack_conversations", "url": "http://127.0.0.1:19991/context/mcp", "headers": [{"name": "Authorization", "value": "Bearer tok-bot"}]}
+        mind.servers["s-bot"] = [bot_server]
+        bot_scene = Scene(session="s-bot", surface="slack", place="slack:T1:C1", audience="group", actor=Who("slack:T1", "UBOT2", "PeerBot", True))
+        asyncio.run(mind._probe_wake("s-bot", bot_scene))
+        assert mind._wake_tool("s-bot", bot_scene)[1] == "slack_follow_up"
+        assert mind._saved_wakes()["slack:T1:C1"]["server"]["headers"][0]["value"] == "Bearer tok-top"
+    finally:
+        store.close()
