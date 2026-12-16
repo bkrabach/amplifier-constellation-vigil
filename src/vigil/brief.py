@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 from .config import Config
 from .memory import OWNER_WORK_CHARS, Memory, clip, owner_work
 from .surfaces import Scene
-from . import commitments
+from . import commitments, schedule
 
 OPEN = "[Vigil presence brief]"
 CLOSE = "[/Vigil presence brief]"
@@ -92,7 +92,7 @@ def _names_here(scene: Scene, memory: Memory) -> list[str]:
 #: What goes first when a brief is over its budget. Recall and news from other places
 #: are the least certain to matter here; who is present, what is due and the owner's
 #: standing instructions are never cut.
-_TRIM_ORDER = ("recall", "elsewhere", "people", "activity", "notebook", "ahead", "commitments")
+_TRIM_ORDER = ("recall", "elsewhere", "people", "activity", "notebook", "schedule", "ahead", "commitments")
 
 
 def _fit(rows: list[tuple[str, bool, str]], budget: int) -> str:
@@ -270,6 +270,11 @@ def compose(scene: Scene, memory: Memory, config: Config, extras: dict[str, Any]
     standing = extras.get("instructions")
     if standing:
         add("Standing instructions from your owner: " + clip(standing, 700))
+
+    if scene.audience == "owner":
+        sched_line = schedule.brief_line(config, memory.store)
+        if sched_line:
+            add(sched_line, "schedule")
 
     total, subjects = memory.note_subjects(scene)
     if total:

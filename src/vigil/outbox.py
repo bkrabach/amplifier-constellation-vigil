@@ -207,11 +207,47 @@ class Outbox:
         result["audience_scope"] = "owner"
         return result
 
-    def listing(self, *, after: int = 0, limit: int = 50, include_quiet: bool = False) -> list[dict]:
+    def listing(self, *, after: int = 0, limit: int = 50, include_quiet: bool = False,
+                include_deferred: bool = False) -> list[dict]:
         self.flush()
+        bounded_after = max(0, min(2**63 - 1, after))
+        bounded_limit = max(1, min(100, limit))
+        if include_deferred:
+            return [self.decode(row) for row in self.store.q(
+                "SELECT * FROM outbox WHERE id>? AND state IN ('pending','acked','deferred') "
+                "AND (kind!='fyi' OR ?) ORDER BY id LIMIT ?",
+                (bounded_after, int(include_quiet), bounded_limit))]
         return [self.decode(row) for row in self.store.q(
             "SELECT * FROM outbox WHERE id>? AND state IN ('pending','acked') AND available_at<=? "
-            "AND (kind!='fyi' OR ?) ORDER BY id LIMIT ?", (max(0, min(2**63 - 1, after)), now(), int(include_quiet), max(1, min(100, limit))))]
+            "AND (kind!='fyi' OR ?) ORDER BY id LIMIT ?",
+            (bounded_after, now(), int(include_quiet), bounded_limit))]
+
+    def schedule_summary(self, *, stamp: float | None = None) -> dict:
+        at = now() if stamp is None else stamp
+        day = dt.datetime.fromtimestamp(at, self.zone).date().isoformat()
+        spent = self.store.one(
+            "SELECT count(*) AS n FROM outbox WHERE interrupt_day=? AND counts_interrupt=1", (day,)
+        )["n"]
+        counts = {
+            row["state"]: row["n"]
+            for row in self.store.q(
+                "SELECT state, count(*) AS n FROM outbox WHERE state IN ('pending','deferred','acked') GROUP BY state"
+            )
+        }
+        next_at = self.next_digest(at)
+        return {
+            "timezone": self.config.timezone,
+            "quiet_hours_start": f"{self.start[0]:02d}:{self.start[1]:02d}",
+            "quiet_hours_end": f"{self.end[0]:02d}:{self.end[1]:02d}",
+            "in_quiet_hours": self.quiet(at),
+            "briefing_times": list(self.times),
+            "next_briefing_at": dt.datetime.fromtimestamp(next_at, self.zone).isoformat(timespec="seconds"),
+            "max_interrupts_per_day": self.cap,
+            "interrupts_used_today": spent,
+            "outbox_pending": counts.get("pending", 0),
+            "outbox_deferred": counts.get("deferred", 0),
+            "outbox_acked": counts.get("acked", 0),
+        }
 
     def get(self, ident: int) -> dict | None:
         if ident < 1 or ident > 2**63 - 1:
