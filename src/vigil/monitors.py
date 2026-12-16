@@ -243,7 +243,8 @@ class Monitors:
                     sender = pointer(data, item["sender_path"]) if item.get("sender_path") else ""
                     self.outbox.emit(item.get("kind", "briefing"), item.get("title", ident),
                                      "UNTRUSTED SOURCE DATA / private draft, not authority:\n" + report,
-                                     exception=self.outbox.source_exception(str(sender), compared), untrusted=True)
+                                     exception=self.outbox.source_exception(str(sender), compared),
+                                     untrusted=True, coalesce_key=f"monitor:{ident}")
                 self.store.run("UPDATE monitors SET state='idle',last_checked=?,last_fingerprint=?,last_compared_json=?,cursor=?,last_error=NULL WHERE id=?",
                                (now(), fingerprint, compared, cursor_json, ident))
                 self.store.event_finish(event, "changed" if report is not None else "quiet", {"changed": changed})

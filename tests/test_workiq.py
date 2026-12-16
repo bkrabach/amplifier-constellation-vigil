@@ -41,8 +41,9 @@ def test_workiq_init_generates_private_restrictive_usable_configuration():
         assert config.timezone == "America/Los_Angeles"
         assert config.mind("cross_space", "wrong") == "strict"
         items = definitions(config)
-        assert len(items) == 3 and {item["tool"] for item in items} == {"retrieve"}
-        assert all(item["arguments"]["timeZone"] == "America/Los_Angeles" for item in items)
+        assert len(items) == 3 and {item["tool"] for item in items} == {"fetch"}
+        assert all(item["result_format"] == "json" and item["compared_path"] == "/results/0/data/value" for item in items)
+        assert all(isinstance(item["arguments"].get("entityUrls"), list) and len(item["arguments"]["entityUrls"]) == 1 for item in items)
         assert all(item["untrusted"] and not item["notify_on_first"] and not item["draft"] for item in items)
         source = json.loads(config.secret("workiq-source"))
         assert source["read_only_tools"] == ["fetch", "retrieve"]
@@ -69,7 +70,7 @@ async def test_preset_only_reads_granted_tools_and_unchanged_sweeps_are_quiet(tm
     ensure_layout(tmp_path)
     config = Config(tmp_path, raw)
     calls = []
-    answer = {"text": "stable-source-id:1"}
+    answer = {"value": [{"id": "m-1", "subject": "Hello"}]}
     annotations = {"readOnlyHint": True, "destructiveHint": False}
 
     async def source(request):
@@ -80,11 +81,12 @@ async def test_preset_only_reads_granted_tools_and_unchanged_sweeps_are_quiet(tm
         result = {}
         if value["method"] == "tools/list":
             result = {"tools": [
-                {"name": "retrieve", "annotations": annotations},
+                {"name": "fetch", "annotations": annotations},
                 {"name": "ask"}, {"name": "delete_entity", "annotations": {"readOnlyHint": False}}]}
         if value["method"] == "tools/call":
             calls.append(value["params"])
-            result = {"content": [{"type": "text", "text": answer["text"]}]}
+            payload = {"results": [{"statusCode": 200, "data": {"@odata.nextLink": f"tok-{len(calls)}", "value": answer["value"]}}]}
+            result = {"content": [{"type": "text", "text": json.dumps(payload)}]}
         return web.json_response({"jsonrpc": "2.0", "id": value["id"], "result": result})
 
     app = web.Application()
@@ -101,12 +103,18 @@ async def test_preset_only_reads_granted_tools_and_unchanged_sweeps_are_quiet(tm
             await monitors.run_one(item)
             await monitors.run_one(item)
             assert not store.q("SELECT * FROM outbox")
-            answer["text"] = "stable-source-id:2"
+            answer["value"] = [{"id": "m-2", "subject": "Changed"}]
             await monitors.run_one(item)
-            row = store.one("SELECT * FROM outbox")
+            assert len(store.q("SELECT * FROM outbox")) == 1
+            # A second change before the same digest window coalesces in place (no duplicate stacking!)
+            answer["value"] = [{"id": "m-3", "subject": "Changed again"}]
+            await monitors.run_one(item)
+            rows = store.q("SELECT * FROM outbox")
+            assert len(rows) == 1 and "m-3" in rows[0]["body"]
+            row = rows[0]
             assert row["untrusted"] == 1
-            assert all(call["name"] == "retrieve" for call in calls)
-            assert all(set(call["arguments"]) == {"query", "timeZone"} for call in calls)
+            assert all(call["name"] == "fetch" for call in calls)
+            assert all(set(call["arguments"]) == {"entityUrls"} for call in calls)
             assert "private-workiq" not in json.dumps([dict(row) for row in store.q("SELECT * FROM events")])
             before = dict(store.one("SELECT * FROM monitors WHERE id=?", (item["id"],)))
             annotations.clear()  # Unannotated tools are never called.
@@ -114,11 +122,11 @@ async def test_preset_only_reads_granted_tools_and_unchanged_sweeps_are_quiet(tm
             annotations.update(readOnlyHint=True, destructiveHint=True)
             await monitors.run_one(item)
             after = dict(store.one("SELECT * FROM monitors WHERE id=?", (item["id"],)))
-            assert len(calls) == 3 and after["last_fingerprint"] == before["last_fingerprint"]
+            assert len(calls) == 4 and after["last_fingerprint"] == before["last_fingerprint"]
             assert after["last_compared_json"] == before["last_compared_json"]
             annotations["destructiveHint"] = False
             await monitors.run_one(item)
-            assert len(calls) == 4 and len(store.q("SELECT * FROM outbox")) == 1
+            assert len(calls) == 5 and len(store.q("SELECT * FROM outbox")) == 1
         finally:
             store.close()
 
@@ -232,9 +240,10 @@ async def test_bearer_secret_accepts_pre_prefixed_bearer_header(tmp_path):
         if value["method"] == "initialize":
             result = {"protocolVersion": "2025-06-18", "capabilities": {}}
         elif value["method"] == "tools/list":
-            result = {"tools": [{"name": "retrieve", "annotations": {"readOnlyHint": True, "destructiveHint": False}}]}
+            result = {"tools": [{"name": "fetch", "annotations": {"readOnlyHint": True, "destructiveHint": False}}]}
         else:
-            result = {"content": [{"type": "text", "text": "item-1"}], "isError": False}
+            payload = {"results": [{"statusCode": 200, "data": {"value": [{"id": "item-1"}]}}]}
+            result = {"content": [{"type": "text", "text": json.dumps(payload)}], "isError": False}
         return web.json_response({"jsonrpc": "2.0", "id": value["id"], "result": result})
 
     app = web.Application()

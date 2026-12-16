@@ -89,7 +89,8 @@ class Outbox:
 
     def emit(self, kind: str, title: str, body: str, *, options: list[str] | None = None,
              dedup: str | None = None, stamp: float | None = None,
-             exception: bool = False, untrusted: bool = False) -> int:
+             exception: bool = False, untrusted: bool = False,
+             coalesce_key: str | None = None) -> int:
         """exception is an operator/source-policy verdict, never a mind-tool argument."""
         stamp = now() if stamp is None else stamp
         options = options or []
@@ -120,6 +121,21 @@ class Outbox:
             defer = not exception and (self.quiet(stamp) or (interrupting and spent >= self.cap))
             state = "deferred" if kind == "briefing" or (kind != "fyi" and defer) else "pending"
             available = self.next_digest(stamp) if state == "deferred" else stamp
+            if state == "deferred" and coalesce_key:
+                # Replace the latest deferred snapshot for the same monitor/digest window
+                # rather than stacking duplicate raw blobs overnight.
+                window_dedup = f"{coalesce_key}:window:{int(available)}"
+                existing = self.store.one(
+                    "SELECT id, state FROM outbox WHERE dedup=?", (window_dedup,))
+                if existing and existing["state"] == "deferred":
+                    self.store.run(
+                        "UPDATE outbox SET created=?,title=?,body=?,options_json=?,untrusted=?,exception=? WHERE id=?",
+                        (stamp, title, body, json.dumps(options), int(untrusted), int(exception), existing["id"]))
+                    if owns_transaction:
+                        self.store.run("COMMIT")
+                    return existing["id"]
+                if dedup is None and not existing:
+                    dedup = window_dedup
             ident = self.store.run(
                 "INSERT INTO outbox(created,kind,title,body,options_json,state,available_at,dedup,interrupt_day,counts_interrupt,untrusted,exception) "
                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
