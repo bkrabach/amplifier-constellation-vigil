@@ -280,7 +280,11 @@ def _slack(scene: Scene, text: str) -> bool:
     else:
         scene.audience = "group"
         scene.place_label = "a Slack channel"
-    if "accepted_work_continuation" in data:
+    wake_info = data.get("agent_wake")
+    if isinstance(wake_info, dict) and wake_info.get("source") == "agent_wake":
+        scene.mode, scene.reminder = "wake", True
+        scene.wake = str(wake_info.get("id") or "") or None
+    elif "accepted_work_continuation" in data:
         scene.mode, scene.reminder = "continuation", True
         note = json.dumps(data.get("accepted_work_continuation")) + str(data.get("continuation_note") or "")
         found = KEEPALIVE.search(note)
