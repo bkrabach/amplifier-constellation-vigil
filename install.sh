@@ -109,7 +109,7 @@ if [[ ! -f $VIGIL_HOME/vigil.toml ]]; then
   init=(--name "$NAME" --owner-name "$OWNER_NAME" --os-user "$(id -un)" --timezone "$TIMEZONE" --mcp-port "$PORT")
   [[ -z $WORKSPACE ]] || init+=(--workspace "$WORKSPACE")
   [[ -z $PROFILE ]] || init+=(--profile "$PROFILE")
-  "$VIGIL" --home "$VIGIL_HOME" init "${init[@]}" "${IDENTITIES[@]}"
+  "$VIGIL" --home "$VIGIL_HOME" init "${init[@]}" ${IDENTITIES[@]+"${IDENTITIES[@]}"}
 fi
 
 engine=(engine install)
