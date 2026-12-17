@@ -84,7 +84,7 @@ For the inspected WorkIQ bridge (`retrieve(query, timeZone)`), generate a conser
 starter without querying M365:
 
 ```sh
-vigil --home HOME init --name Soren --owner-name Owner --profile personal-assistant \
+vigil --home HOME init --name Assistant --owner-name Owner --profile personal-assistant \
   --workiq-url http://127.0.0.1:47910/mcp
 vigil --home HOME secret workiq-bridge-auth --file PRIVATE_BRIDGE_TOKEN_FILE
 ```

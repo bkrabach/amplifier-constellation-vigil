@@ -33,7 +33,7 @@ def test_workiq_init_generates_private_restrictive_usable_configuration():
     # Vigil intentionally refuses overlong Unix socket paths.
     with tempfile.TemporaryDirectory(prefix="vwi-") as directory:
         home = Path(directory)
-        args = argparse.Namespace(home=str(home), name="Soren", owner_name="Owner", os_user="owner",
+        args = argparse.Namespace(home=str(home), name="Assistant", owner_name="Owner", os_user="owner",
             timezone=None, workspace=None, mcp_port=47821, force=False, identity=[],
             profile="personal-assistant", workiq_url="http://127.0.0.1:47910/mcp")
         cmd_init(args)

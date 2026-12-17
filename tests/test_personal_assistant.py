@@ -47,7 +47,7 @@ def stamp(value: str) -> float:
 @pytest.fixture
 def config(tmp_path):
     ensure_layout(tmp_path)
-    return Config(tmp_path, {"agent": {"name": "Soren", "timezone": "UTC"},
+    return Config(tmp_path, {"agent": {"name": "Assistant", "timezone": "UTC"},
                              "owner": {"name": "Owner"}, "mind": {"dream_at": "off"}})
 
 
@@ -107,20 +107,20 @@ def test_archive_and_binary_verification_for_each_platform(config, monkeypatch, 
 
 
 def test_launchagent_and_installer_preview_do_not_write(tmp_path):
-    home = tmp_path / "Soren & cafe"
-    rendered = launch_agent(home, "soren")
+    home = tmp_path / "Assistant & cafe"
+    rendered = launch_agent(home, "assistant")
     parsed = plistlib.loads(rendered)
     assert parsed["KeepAlive"] is True and parsed["RunAtLoad"] is True
     assert parsed["UMask"] == 0o077 and parsed["ExitTimeOut"] == 75
     assert parsed["ProgramArguments"] == [str(home / "venv/bin/vigil"), "--home", str(home), "serve"]
     assert parsed["StandardErrorPath"].startswith(str(home / "logs"))
     for platform in ("Darwin", "Linux"):
-        result = subprocess.run(["bash", str(ROOT / "install.sh"), "--name", "Soren & Cafe", "--home", str(home),
+        result = subprocess.run(["bash", str(ROOT / "install.sh"), "--name", "Assistant & Cafe", "--home", str(home),
                                  "--dry-run", "--platform", platform], capture_output=True, text=True, check=True)
         assert not home.exists()
         if platform == "Darwin":
             xml = result.stdout[:result.stdout.index("</plist>") + len("</plist>")]
-            assert plistlib.loads(xml.encode())["Label"] == "io.vigil.soren-cafe"
+            assert plistlib.loads(xml.encode())["Label"] == "io.vigil.assistant-cafe"
             assert "launchctl bootstrap" in result.stdout and "launchctl kickstart" in result.stdout
             assert "systemctl" not in result.stdout
         else:
@@ -134,7 +134,7 @@ def test_profile_defaults_preserve_existing_configs(config, store, tmp_path):
     assert config.mind("cross_space", "overlap") == "strict"
     config.raw["mind"]["cross_space"] = "hints"
     assert config.mind("cross_space", "overlap") == "hints"  # an explicit policy remains explicit
-    args = argparse.Namespace(home=str(tmp_path / "init"), name="Soren", owner_name="Owner", os_user="owner",
+    args = argparse.Namespace(home=str(tmp_path / "init"), name="Assistant", owner_name="Owner", os_user="owner",
                               timezone="UTC", force=False, identity=[], workspace=None, mcp_port=47821,
                               profile="personal-assistant")
     cli.cmd_init(args)
@@ -532,7 +532,7 @@ def test_mind_tools_are_fixed_and_owner_outbox_is_not_a_cross_room_escape(config
 
 
 def test_self_status_offline_is_unknown_not_safe_idle(config, monkeypatch, capsys):
-    (config.home / "vigil.toml").write_text('[agent]\nname="Soren"\n[server]\nmcp_port=1\n')
+    (config.home / "vigil.toml").write_text('[agent]\nname="Assistant"\n[server]\nmcp_port=1\n')
     monkeypatch.setattr(cli.urllib.request, "urlopen", lambda *a, **kw: (_ for _ in ()).throw(OSError("down")))
     cli.cmd_self_status(argparse.Namespace(home=str(config.home), json=True))
     result = json.loads(capsys.readouterr().out)
@@ -728,7 +728,7 @@ def test_mind_schedule_exposes_proactive_config_safely_and_outbox_list_shows_def
 
     ensure_layout(tmp_path)
     cfg = Config(tmp_path, {
-        "agent": {"name": "Soren", "timezone": "America/Los_Angeles"},
+        "agent": {"name": "Assistant", "timezone": "America/Los_Angeles"},
         "owner": {"name": "Owner"},
         "mind": {"dream_at": "03:30"},
         "attention_budget": {
