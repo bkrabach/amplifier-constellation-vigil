@@ -76,8 +76,8 @@ def test_official_pins_are_exact():
         "binary_sha256": "88626b3f18d09d45d8947050cb712c97bb91fedad3e00c763e2693cc535db157",
     }
     assert engine.RELEASES["0.15.20"]["macos-x86_64"]["binary_sha256"] == "6ccbb009274786e52726c8e9e311bfd264c400a0b117bd333295856c546b9eba"
-    for version in ("0.15.20", "0.15.21"):
-        assert len(engine.RELEASES[version]) == 4
+    for version, expected in (("0.15.20", 4), ("0.15.21", 6)):
+        assert len(engine.RELEASES[version]) == expected
         for pin in engine.RELEASES[version].values():
             assert all(len(bytes.fromhex(value)) == 32 for value in pin.values())
 
