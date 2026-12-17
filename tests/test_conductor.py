@@ -1133,8 +1133,9 @@ def test_a_restart_does_not_leave_held_work_waiting_for_someone_to_speak(tmp_pat
         sid = (await client.conn.send_request("session/new", {"cwd": config.workspace, "mcpServers": [tools.server]}))["sessionId"]
         await client.conn.send_request("session/prompt", {"sessionId": sid, "prompt": chat(1, "hello there")})
         place = daemon.mind.scenes[sid].place
-        assert json.loads(saved.read_text())[place]["server"] == tools.server
-        assert saved.stat().st_mode & 0o777 == 0o600 and saved.parent.stat().st_mode & 0o077 == 0
+        assert json.loads(saved.read_text(encoding="utf-8"))[place]["server"] == tools.server
+        if not IS_WINDOWS:
+            assert saved.stat().st_mode & 0o777 == 0o600 and saved.parent.stat().st_mode & 0o077 == 0
         await client.close()
         daemon._stop.set()
         await task
