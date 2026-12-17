@@ -55,13 +55,20 @@ $VenvDir = Join-Path $HomeDir "venv"
 $VigilExe = Join-Path $VenvDir "Scripts\vigil.exe"
 
 if (-not (Test-Path $VigilExe)) {
+    $VenvPy = Join-Path $VenvDir "Scripts\python.exe"
     if (Get-Command uv -ErrorAction SilentlyContinue) {
         & uv venv --python 3.12 $VenvDir
-        & uv pip install --python (Join-Path $VenvDir "Scripts\python.exe") $RepoRoot
+        & uv pip install --native-tls --python $VenvPy $RepoRoot
+        if ($LASTEXITCODE -ne 0) {
+            # Fallback to pip so corporate pip.ini mirrors work seamlessly.
+            & $VenvPy -m ensurepip
+            & $VenvPy -m pip install $RepoRoot
+        }
     } else {
         & python -m venv $VenvDir
         & (Join-Path $VenvDir "Scripts\pip.exe") install $RepoRoot
     }
+    if (-not (Test-Path $VigilExe)) { throw "Vigil installation failed: $VigilExe not found." }
 }
 
 $InitArgs = @("--home", $HomeDir, "init", "--name", $Name, "--owner-name", $Owner, "--os-user", $OsUser, "--timezone", $Timezone, "--mcp-port", "$McpPort")
