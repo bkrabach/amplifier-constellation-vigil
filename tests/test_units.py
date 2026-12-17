@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import sys
 import time
 from pathlib import Path
 
@@ -1049,6 +1050,7 @@ def test_decision_wire_and_normalize():
         decisions._normalize(jev, qs, {"answers": {"effort": {"type": "choice", "choice": "extreme"}, "recall": {"type": "noul", "noul": 0.5}}})
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows uses loopback TCP instead of Unix sockets")
 def test_a_home_whose_socket_path_cannot_exist_is_refused(tmp_path: Path):
     from vigil.config import SOCKET_PATH_LIMIT, socket_path, socket_path_problem
 
@@ -1064,7 +1066,11 @@ def test_a_home_whose_socket_path_cannot_exist_is_refused(tmp_path: Path):
 
 def test_the_default_engine_is_pinned_for_linux_and_macos():
     pins = engine.RELEASES[engine.DEFAULT_VERSION]
-    assert set(pins) == {"linux-aarch64", "linux-x86_64", "macos-aarch64", "macos-x86_64"}
+    assert set(pins) == {
+        "linux-aarch64", "linux-x86_64",
+        "macos-aarch64", "macos-x86_64",
+        "windows-aarch64", "windows-x86_64",
+    }
     for entry in pins.values():
         assert all(len(entry[key]) == 64 for key in ("asset_sha256", "binary_sha256"))
 

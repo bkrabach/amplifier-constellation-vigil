@@ -312,10 +312,11 @@ def test_the_token_identity_reads_a_secret_only_its_owner_can_read(tmp_path):
         hubgit, config, _ = client(tmp_path, hub, http)
         assert json.loads(await hubgit.call(ROOM, "github_issue", {"repo": "acme/open", "number": 1}))["title"] == "An issue"
         assert github.problems(config) == []
-        os.chmod(config.secrets_dir / "github-token", 0o644)
-        hubgit.identity._until = 0
-        assert "identity could not be used" in await refused(hubgit.call(ROOM, "github_issue", {"repo": "acme/open", "number": 1}))
-        assert any("readable by others" in problem for problem in github.problems(config))
+        if sys.platform != "win32":
+            os.chmod(config.secrets_dir / "github-token", 0o644)
+            hubgit.identity._until = 0
+            assert "identity could not be used" in await refused(hubgit.call(ROOM, "github_issue", {"repo": "acme/open", "number": 1}))
+            assert any("readable by others" in problem for problem in github.problems(config))
     go(body)
 
 

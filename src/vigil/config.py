@@ -8,18 +8,26 @@ standard-library only so the ACP shim can import it cheaply.
 from __future__ import annotations
 
 import os
-import stat
 import sys
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .oscompat import IS_WINDOWS, chmod_private, private_file_readable, write_private_text
+
 CONFIG_FILE = "vigil.toml"
 
 #: Variables a spawned runtime inherits from the daemon. Everything else is dropped,
 #: which matches how Instance and the adapters launch their ACP children.
-PASS_ENV = ("PATH", "USER", "LANG", "LC_ALL", "TMPDIR", "TEMP", "TMP", "SSL_CERT_FILE", "SSL_CERT_DIR")
+_POSIX_PASS_ENV = ("PATH", "USER", "LANG", "LC_ALL", "TMPDIR", "TEMP", "TMP", "SSL_CERT_FILE", "SSL_CERT_DIR")
+_WINDOWS_PASS_ENV = (
+    "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT",
+    "USERPROFILE", "LOCALAPPDATA", "APPDATA", "PROGRAMDATA",
+    "USERNAME", "USERDOMAIN", "HOMEDRIVE", "HOMEPATH",
+    "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
+)
+PASS_ENV = _POSIX_PASS_ENV + (_WINDOWS_PASS_ENV if IS_WINDOWS else ())
 
 
 @dataclass
@@ -127,24 +135,18 @@ class Config:
     def secret(self, name: str) -> str | None:
         """Read a named secret. Files must be private to the owner, like every other
         Constellation component requires."""
-        if not name or "/" in name or name.startswith("."):
+        if not name or "/" in name or "\\" in name or name.startswith("."):
             return None
         path = self.secrets_dir / name
+        if not private_file_readable(path):
+            return None
         try:
-            info = path.lstat()
+            return path.read_text(encoding="utf-8").strip() or None
         except OSError:
             return None
-        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
-            return None
-        return path.read_text().strip() or None
 
     def write_secret(self, name: str, value: str) -> None:
-        self.secrets_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        path = self.secrets_dir / name
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as handle:
-            handle.write(value.strip() + "\n")
-        os.chmod(path, 0o600)
+        write_private_text(self.secrets_dir / name, value.strip() + "\n", mode=0o600)
 
     # ---- runtimes ------------------------------------------------------------------
     @property
@@ -215,7 +217,7 @@ class Config:
 def ensure_layout(home: Path) -> None:
     for sub in ("run", "logs", "secrets", "memory", "workspace"):
         (home / sub).mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(home, 0o700)
+    chmod_private(home, 0o700)
 
 
 #: A Unix socket's path has to fit the kernel's address structure, terminator included:
@@ -231,6 +233,10 @@ def socket_path_problem(home: Path) -> str | None:
     """Why the daemon could not listen under this home, or None. Without the daemon the
     bridge starts the runtime alone, and the agent then has no memory tools, so a home
     that cannot work is refused when it is created and when the daemon starts."""
+    if IS_WINDOWS:
+        # Windows attaches via authenticated loopback TCP (run/vigil.endpoint.json),
+        # so the POSIX 104/108-byte Unix socket path limit does not apply.
+        return None
     path = socket_path(home)
     size = len(os.fsencode(str(path)))
     if size > SOCKET_PATH_LIMIT:

@@ -10,7 +10,9 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-DEFAULT_HOME = os.environ.get("VIGIL_HOME") or os.path.expanduser("~/.local/share/vigil/default")
+from .oscompat import chmod_private, default_home, runtime_binary_name
+
+DEFAULT_HOME = os.environ.get("VIGIL_HOME") or str(default_home())
 
 TEMPLATE = """\
 schema = 1
@@ -41,7 +43,7 @@ background = "native"
 # supports is available; choose with `vigil engine init -- --provider ... --model ...`.
 [runtimes.native]
 kind = "native"
-command = ["${{VIGIL_HOME}}/engine/bin/agent-runtime", "--home", "${{VIGIL_HOME}}/engine/home", "acp"]
+command = ["${{VIGIL_HOME}}/engine/bin/{runtime_bin}", "--home", "${{VIGIL_HOME}}/engine/home", "acp"]
 
 [runtimes.native.secret_env]
 AGENT_MODEL_API_KEY = "model-key"
@@ -107,16 +109,17 @@ def cmd_init(args: argparse.Namespace) -> None:
     target.write_text(TEMPLATE.format(
         name=_q(args.name), timezone=_q(args.timezone or ("America/Los_Angeles" if workiq_url else "UTC")),
         workspace=_q(workspace), owner_name=_q(args.owner_name),
-        os_user=_q(args.os_user), identities=", ".join(identities), port=args.mcp_port))
+        os_user=_q(args.os_user), identities=", ".join(identities), port=args.mcp_port,
+        runtime_bin=runtime_binary_name()), encoding="utf-8")
     if getattr(args, "profile", None) == "personal-assistant":
-        text = target.read_text().replace("[mind]\n", '[mind]\nprofile = "personal_assistant"\ncross_space = "strict"\n')
+        text = target.read_text(encoding="utf-8").replace("[mind]\n", '[mind]\nprofile = "personal_assistant"\ncross_space = "strict"\n')
         text += '\n[attention_budget]\nquiet_hours_start = "20:00"\nquiet_hours_end = "08:00"\nmax_interrupts_per_day = 3\nbriefing_times = ["08:00", "16:00"]\nexception_senders = []\nexception_keywords = []\n'
-        target.write_text(text)
+        target.write_text(text, encoding="utf-8")
     if descriptor:
         from .config import Config
-        target.write_text(target.read_text() + workiq_text)
+        target.write_text(target.read_text(encoding="utf-8") + workiq_text, encoding="utf-8")
         Config.load(home).write_secret("workiq-source", json.dumps(descriptor))
-    os.chmod(target, 0o600)
+    chmod_private(target, 0o600)
     print(f"Created {target}")
 
 

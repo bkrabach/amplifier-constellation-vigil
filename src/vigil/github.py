@@ -23,7 +23,6 @@ import json
 import logging
 import re
 import shutil
-import stat
 import time
 from collections.abc import Callable
 from typing import Any
@@ -160,12 +159,11 @@ def problems(config: Config) -> list[str]:
     return found
 
 
+from .oscompat import private_file_readable
+
+
 def _private_file(path: Any) -> bool:
-    try:
-        info = path.lstat()
-    except OSError:
-        return False
-    return stat.S_ISREG(info.st_mode) and not info.st_mode & 0o077
+    return private_file_readable(path)
 
 
 def _b64url(data: bytes) -> bytes:
