@@ -32,6 +32,7 @@ import aiohttp
 
 from .config import CONFIG_FILE, Config
 from .mcp import ToolError
+from .oscompat import private_file_readable
 from .surfaces import Scene
 
 log = logging.getLogger("vigil.github")

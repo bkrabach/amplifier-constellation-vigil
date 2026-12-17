@@ -10,6 +10,7 @@ import json
 import os
 import plistlib
 import subprocess
+import sys
 import tarfile
 from pathlib import Path
 from types import SimpleNamespace
