@@ -160,9 +160,6 @@ def problems(config: Config) -> list[str]:
     return found
 
 
-from .oscompat import private_file_readable
-
-
 def _private_file(path: Any) -> bool:
     return private_file_readable(path)
 
