@@ -26,4 +26,6 @@ jobs:
       - name: Lint
         run: uv run ruff check src tests
       - name: Test
+        env:
+          TMPDIR: ${{ runner.os == 'macOS' && '/tmp' || '' }}
         run: uv run pytest
