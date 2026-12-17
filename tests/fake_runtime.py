@@ -8,6 +8,7 @@ import asyncio
 import json
 import os
 import sys
+import threading
 
 from acp.connection import Connection
 
@@ -109,14 +110,72 @@ async def handler(method: str, params, is_notification: bool):
     return {}
 
 
+class _StdoutWriter:
+    """Minimal StreamWriter-compatible stdout wrapper for Windows ProactorEventLoop."""
+
+    def __init__(self) -> None:
+        self._closed = False
+
+    def write(self, data: bytes) -> None:
+        if self._closed or not data:
+            return
+        view = memoryview(data)
+        while view:
+            written = os.write(1, view)
+            view = view[written:]
+
+    async def drain(self) -> None:
+        return None
+
+    def close(self) -> None:
+        self._closed = True
+
+    def is_closing(self) -> bool:
+        return self._closed
+
+    async def wait_closed(self) -> None:
+        return None
+
+
+async def _stdio_streams(loop: asyncio.AbstractEventLoop):
+    reader = asyncio.StreamReader(limit=32 * 1024 * 1024)
+    if sys.platform == "win32":
+        import msvcrt
+
+        for fd in (0, 1):
+            try:
+                msvcrt.setmode(fd, os.O_BINARY)
+            except OSError:
+                pass
+
+        def _pump() -> None:
+            try:
+                while True:
+                    chunk = os.read(0, 65536)
+                    if not chunk:
+                        break
+                    loop.call_soon_threadsafe(reader.feed_data, chunk)
+            except OSError:
+                pass
+            finally:
+                try:
+                    loop.call_soon_threadsafe(reader.feed_eof)
+                except RuntimeError:
+                    pass
+
+        threading.Thread(target=_pump, daemon=True).start()
+        return reader, _StdoutWriter()
+
+    await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
+    transport, protocol = await loop.connect_write_pipe(asyncio.streams.FlowControlMixin, sys.stdout)
+    return reader, asyncio.StreamWriter(transport, protocol, reader, loop)
+
+
 async def main() -> None:
     global conn
     _load()
     loop = asyncio.get_running_loop()
-    reader = asyncio.StreamReader(limit=32 * 1024 * 1024)
-    await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
-    transport, protocol = await loop.connect_write_pipe(asyncio.streams.FlowControlMixin, sys.stdout)
-    writer = asyncio.StreamWriter(transport, protocol, reader, loop)
+    reader, writer = await _stdio_streams(loop)
     conn = Connection(handler, writer, reader, listening=False)
     await conn.main_loop()
 

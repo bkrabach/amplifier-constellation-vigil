@@ -48,7 +48,8 @@ def test_workiq_init_generates_private_restrictive_usable_configuration():
         source = json.loads(config.secret("workiq-source"))
         assert source["read_only_tools"] == ["fetch", "retrieve"]
         assert not config.secret("workiq-bridge-auth")
-        assert (home / "secrets/workiq-source").stat().st_mode & 0o077 == 0
+        from vigil.oscompat import private_file_readable
+        assert private_file_readable(home / "secrets/workiq-source")
         before = (home / "vigil.toml").read_bytes()
         with pytest.raises(SystemExit, match="already exists"):
             cmd_init(args)

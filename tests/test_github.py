@@ -278,9 +278,19 @@ def test_a_changed_table_is_taken_up_without_a_restart(tmp_path):
 
 def test_the_gh_identity_asks_the_cli_and_the_token_goes_nowhere_else(tmp_path, caplog):
     counter = tmp_path / "gh-calls"
-    fake = tmp_path / "gh"
-    fake.write_text(f"#!/bin/sh\n[ \"$1 $2 $3 $4\" = \"auth token --hostname github.com\" ] || exit 2\necho x >> {counter}\necho {TOKEN}\n")
-    fake.chmod(0o700)
+    if sys.platform == "win32":
+        fake = tmp_path / "gh.cmd"
+        fake.write_text(
+            f'@echo off\r\n'
+            f'if not "%1 %2 %3 %4"=="auth token --hostname github.com" exit /b 2\r\n'
+            f'echo x>> "{counter}"\r\n'
+            f'echo {TOKEN}\r\n',
+            encoding="utf-8",
+        )
+    else:
+        fake = tmp_path / "gh"
+        fake.write_text(f"#!/bin/sh\n[ \"$1 $2 $3 $4\" = \"auth token --hostname github.com\" ] || exit 2\necho x >> {counter}\necho {TOKEN}\n")
+        fake.chmod(0o700)
 
     async def body(hub, http):
         hubgit, _, store = client(tmp_path, hub, http, identity="gh", gh=str(fake))
@@ -312,10 +322,11 @@ def test_the_token_identity_reads_a_secret_only_its_owner_can_read(tmp_path):
         hubgit, config, _ = client(tmp_path, hub, http)
         assert json.loads(await hubgit.call(ROOM, "github_issue", {"repo": "acme/open", "number": 1}))["title"] == "An issue"
         assert github.problems(config) == []
-        os.chmod(config.secrets_dir / "github-token", 0o644)
-        hubgit.identity._until = 0
-        assert "identity could not be used" in await refused(hubgit.call(ROOM, "github_issue", {"repo": "acme/open", "number": 1}))
-        assert any("readable by others" in problem for problem in github.problems(config))
+        if sys.platform != "win32":
+            os.chmod(config.secrets_dir / "github-token", 0o644)
+            hubgit.identity._until = 0
+            assert "identity could not be used" in await refused(hubgit.call(ROOM, "github_issue", {"repo": "acme/open", "number": 1}))
+            assert any("readable by others" in problem for problem in github.problems(config))
     go(body)
 
 

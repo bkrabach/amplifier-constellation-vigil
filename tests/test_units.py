@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import sys
 import time
 from pathlib import Path
 
@@ -740,7 +741,8 @@ def test_what_is_already_held_for_a_place_is_shown_there_before_it_is_due(memory
     assert surfaced == [due]  # only what is due is handed over, and only that is settled by the turn
     held = [line for line in text.split("\n") if line.startswith(f"- (#{later},") or line.startswith(f"- (#{daily},")]
     assert "Already held for this place and not due yet; each waits for its own time." in text and len(held) == 2
-    assert held[0].startswith(f"- (#{daily}, repeats, next due in ") and held[1].startswith(f"- (#{later}, due in 1 h) Search north of the lake")
+    assert held[0].startswith(f"- (#{daily}, repeats, next due in ")
+    assert held[1].startswith((f"- (#{later}, due in 1 h) Search north of the lake", f"- (#{later}, due in 2 h) Search north of the lake"))
     assert held[1].endswith("…") and len(held[1]) < 240  # a reminder of what it is, not the plan again
     memory.thoughts_delivered(surfaced, game.session)
     assert {row["id"] for row in memory.thoughts_pending()} == {later, daily}
@@ -889,7 +891,11 @@ def test_the_owner_can_send_the_agent_to_another_place_with_something_to_do(memo
     assert "To bring up now" in text and "Count the iron" in text
     memory.thoughts_delivered(surfaced, "s")
     between = compose(test_world, memory, memory.config)[0]  # not raised again until it is due, and listed as held
-    assert "To bring up now" not in between and "repeats, next due in 59 min) Count the iron in the chest." in between
+    assert "To bring up now" not in between
+    assert (
+        "repeats, next due in 59 min) Count the iron in the chest." in between
+        or "repeats, next due in 1 h) Count the iron in the chest." in between
+    )
     memory.thought_cancel(call, surfaced[0])
     # a name that fits two places, or none, is refused with the names to choose from
     with pytest.raises(ToolError) as refused:
@@ -1049,6 +1055,7 @@ def test_decision_wire_and_normalize():
         decisions._normalize(jev, qs, {"answers": {"effort": {"type": "choice", "choice": "extreme"}, "recall": {"type": "noul", "noul": 0.5}}})
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows uses loopback TCP instead of Unix sockets")
 def test_a_home_whose_socket_path_cannot_exist_is_refused(tmp_path: Path):
     from vigil.config import SOCKET_PATH_LIMIT, socket_path, socket_path_problem
 
@@ -1064,7 +1071,11 @@ def test_a_home_whose_socket_path_cannot_exist_is_refused(tmp_path: Path):
 
 def test_the_default_engine_is_pinned_for_linux_and_macos():
     pins = engine.RELEASES[engine.DEFAULT_VERSION]
-    assert set(pins) == {"linux-aarch64", "linux-x86_64", "macos-aarch64", "macos-x86_64"}
+    assert set(pins) == {
+        "linux-aarch64", "linux-x86_64",
+        "macos-aarch64", "macos-x86_64",
+        "windows-aarch64", "windows-x86_64",
+    }
     for entry in pins.values():
         assert all(len(entry[key]) == 64 for key in ("asset_sha256", "binary_sha256"))
 

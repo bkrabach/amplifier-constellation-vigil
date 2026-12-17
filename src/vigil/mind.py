@@ -16,7 +16,6 @@ import dataclasses
 import datetime
 import json
 import logging
-import os
 import re
 import secrets
 from typing import Any
@@ -983,26 +982,23 @@ class Mind:
         return soonest
 
     def _saved_wakes(self) -> dict[str, dict[str, Any]]:
+        from .oscompat import private_file_readable
+
         places = getattr(self, "wake_places", None)
         if places is None:
             try:
                 path = self.config.secrets_dir / WAKE_SERVERS
-                info = path.lstat()
                 # Like every secret here: a file that others can read is not used.
-                places = json.loads(path.read_text()) if not info.st_mode & 0o077 else {}
+                places = json.loads(path.read_text(encoding="utf-8")) if private_file_readable(path) else {}
             except (OSError, ValueError):
                 places = {}
             self.wake_places = places = places if isinstance(places, dict) else {}
         return places
 
     def _save_wakes(self) -> None:
-        folder = self.config.secrets_dir
-        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-        scratch = folder / (WAKE_SERVERS + ".new")
-        handle = os.open(scratch, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(handle, "w") as out:
-            json.dump(self._saved_wakes(), out)
-        os.replace(scratch, folder / WAKE_SERVERS)
+        from .oscompat import write_private_text
+
+        write_private_text(self.config.secrets_dir / WAKE_SERVERS, json.dumps(self._saved_wakes()), mode=0o600)
 
     def _slack_tendable(self, scene: Scene) -> bool:
         """Slack `wake` is scoped to top-level human turns in owner DMs or group channels.

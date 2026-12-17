@@ -20,6 +20,7 @@ from vigil.brief import CLOSE, OPEN
 from vigil.cli import cmd_status
 from vigil.config import Config
 from vigil.daemon import Daemon
+from vigil.oscompat import IS_WINDOWS, endpoint_path, read_endpoint
 from vigil.surfaces import Scene
 
 HERE = Path(__file__).parent
@@ -41,7 +42,7 @@ schema = 1
 [agent]
 name = "Tester"
 timezone = "UTC"
-workspace = "{home}/workspace"
+workspace = {json.dumps(str(home / "workspace"))}
 [owner]
 name = "Olive"
 os_user = "olive"
@@ -51,12 +52,12 @@ mcp_port = {port}
 [runtime]
 main = "fake"
 [runtimes.fake]
-command = ["{sys.executable}", "{HERE / 'fake_runtime.py'}"]
+command = [{json.dumps(sys.executable)}, {json.dumps(str(HERE / "fake_runtime.py"))}]
 [runtimes.fake.env]
-FAKE_RUNTIME_STATE = "{home}/fake-state.json"
+FAKE_RUNTIME_STATE = {json.dumps(str(home / "fake-state.json"))}
 [mind]
 dream_at = "off"
-""" + extra)
+""" + extra, encoding="utf-8")
     return Config.load(home)
 
 
@@ -80,8 +81,14 @@ class Client:
         return None
 
     async def attach(self, config: Config) -> None:
-        reader, writer = await asyncio.open_unix_connection(str(config.socket_path), limit=32 * 1024 * 1024)
-        writer.write(b'{"vigil":"attach","pid":1}\n')
+        if IS_WINDOWS:
+            ep = read_endpoint(config.home)
+            assert ep is not None, "daemon endpoint file missing"
+            reader, writer = await asyncio.open_connection(ep["host"], ep["port"], limit=32 * 1024 * 1024)
+            writer.write((json.dumps({"vigil": "attach", "pid": 1, "token": ep["token"]}) + "\n").encode())
+        else:
+            reader, writer = await asyncio.open_unix_connection(str(config.socket_path), limit=32 * 1024 * 1024)
+            writer.write(b'{"vigil":"attach","pid":1}\n')
         self.writer = writer
         self.conn = Connection(self.handler, writer, reader)
         self.init = await self.conn.send_request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
@@ -101,7 +108,7 @@ def run(tmp_path):
             daemon = Daemon(config)
             task = asyncio.create_task(daemon.run())
             for _ in range(100):
-                if config.socket_path.exists():
+                if (endpoint_path(config.home) if IS_WINDOWS else config.socket_path).exists():
                     break
                 await asyncio.sleep(0.02)
             try:
@@ -221,7 +228,10 @@ def test_a_turn_that_arrives_during_a_restart_waits_for_the_daemon(tmp_path):
     asyncio.run(body())
     began = time.monotonic()
     with pytest.raises(OSError):
-        shim._connect(str(tmp_path / "nothing" / "vigil.sock"), wait=0.3)
+        if IS_WINDOWS:
+            shim._connect_tcp(str(tmp_path / "nothing"), wait=0.3)
+        else:
+            shim._connect(str(tmp_path / "nothing" / "vigil.sock"), wait=0.3)
     assert time.monotonic() - began < 1.5, "a daemon that is really down is given up on within the bound"
 
 
@@ -1123,8 +1133,9 @@ def test_a_restart_does_not_leave_held_work_waiting_for_someone_to_speak(tmp_pat
         sid = (await client.conn.send_request("session/new", {"cwd": config.workspace, "mcpServers": [tools.server]}))["sessionId"]
         await client.conn.send_request("session/prompt", {"sessionId": sid, "prompt": chat(1, "hello there")})
         place = daemon.mind.scenes[sid].place
-        assert json.loads(saved.read_text())[place]["server"] == tools.server
-        assert saved.stat().st_mode & 0o777 == 0o600 and saved.parent.stat().st_mode & 0o077 == 0
+        assert json.loads(saved.read_text(encoding="utf-8"))[place]["server"] == tools.server
+        if not IS_WINDOWS:
+            assert saved.stat().st_mode & 0o777 == 0o600 and saved.parent.stat().st_mode & 0o077 == 0
         await client.close()
         daemon._stop.set()
         await task

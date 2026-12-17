@@ -20,6 +20,8 @@ import asyncio
 import logging
 import os
 import signal
+import subprocess
+import sys
 import time
 from typing import Any
 
@@ -66,17 +68,20 @@ class RuntimeProc:
                 self.launch_sha256 = None
         env = self.config.runtime_env(self.spec)
         stderr = open(self.config.log_dir / f"runtime-{self.spec.name}.log", "ab")
+        spawn_kwargs: dict[str, Any] = {
+            "stdin": asyncio.subprocess.PIPE,
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": stderr,
+            "env": env,
+            "cwd": self.spec.cwd if os.path.isdir(self.spec.cwd) else None,
+            "limit": STREAM_LIMIT,
+        }
+        if sys.platform == "win32":
+            spawn_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            spawn_kwargs["start_new_session"] = True
         try:
-            self.proc = await asyncio.create_subprocess_exec(
-                *self.spec.command,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=stderr,
-                env=env,
-                cwd=self.spec.cwd if os.path.isdir(self.spec.cwd) else None,
-                start_new_session=True,
-                limit=STREAM_LIMIT,
-            )
+            self.proc = await asyncio.create_subprocess_exec(*self.spec.command, **spawn_kwargs)
         finally:
             stderr.close()
         assert self.proc.stdin and self.proc.stdout
@@ -116,16 +121,28 @@ class RuntimeProc:
             try:
                 await asyncio.wait_for(proc.wait(), 2.0)
             except TimeoutError:
-                for sig, grace in ((signal.SIGTERM, 2.0), (signal.SIGKILL, 2.0)):
-                    try:
-                        os.killpg(proc.pid, sig)
-                    except ProcessLookupError:
-                        break
-                    try:
-                        await asyncio.wait_for(proc.wait(), grace)
-                        break
-                    except TimeoutError:
-                        continue
+                if sys.platform == "win32":
+                    for action, grace in ((proc.terminate, 2.0), (proc.kill, 2.0)):
+                        try:
+                            action()
+                        except ProcessLookupError:
+                            break
+                        try:
+                            await asyncio.wait_for(proc.wait(), grace)
+                            break
+                        except TimeoutError:
+                            continue
+                else:
+                    for sig, grace in ((signal.SIGTERM, 2.0), (signal.SIGKILL, 2.0)):
+                        try:
+                            os.killpg(proc.pid, sig)
+                        except ProcessLookupError:
+                            break
+                        try:
+                            await asyncio.wait_for(proc.wait(), grace)
+                            break
+                        except TimeoutError:
+                            continue
 
 
 def patch_initialize(result: dict[str, Any], config: Config, runtime_name: str) -> dict[str, Any]:

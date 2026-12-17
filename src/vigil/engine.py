@@ -18,11 +18,13 @@ import subprocess
 import tarfile
 import tempfile
 import urllib.request
+import zipfile
 from pathlib import Path
 from typing import Any
 
 from . import github, prompts
 from .config import Config
+from .oscompat import chmod_private, runtime_binary_name
 
 REPOSITORY = "microsoft/amplifier-constellation-runtime"
 
@@ -67,6 +69,14 @@ RELEASES: dict[str, dict[str, dict[str, str]]] = {
         "macos-x86_64": {
             "asset_sha256": "8d0665fa9c32c9682a69b460f11a2e9db1d7de3435ad3ae4f951e869a0df86c7",
             "binary_sha256": "6a49d9791e741532a65c541fb07960d6c300efe37d3099820462f652c1e1b885",
+        },
+        "windows-x86_64": {
+            "asset_sha256": "6754e7dd9ba2e0c23a0dbe5de800f2b7d27132a09d7ec21048c0e7782862a944",
+            "binary_sha256": "d519da05382c9c66635c14e4a002a90fa19c1ac1583d7df4c97fc1173a3196f0",
+        },
+        "windows-aarch64": {
+            "asset_sha256": "65ea8506b1178e924955081ae54342286bc424bb0464ba1659edd35c061188bd",
+            "binary_sha256": "4d6d2726b68e387d5880715d5a7ea442e82aad9fad2dd248ba6a36cd19be0363",
         },
     },
     "0.15.20": {
@@ -181,7 +191,24 @@ def platform_key() -> str:
 
 
 def binary_path(config: Config) -> Path:
-    return config.home / "engine" / "bin" / "agent-runtime"
+    return config.home / "engine" / "bin" / runtime_binary_name()
+
+
+def _extract_runtime_binary(archive: Path, key: str) -> bytes:
+    """Extract the `agent-runtime` (or `.exe`) binary from a release archive."""
+    if key.startswith("windows-"):
+        with zipfile.ZipFile(archive) as zf:
+            names = [n for n in zf.namelist() if Path(n).name == "agent-runtime.exe"]
+            if not names:
+                raise RuntimeError("Runtime zip archive does not contain agent-runtime.exe.")
+            return zf.read(names[0])
+    with tarfile.open(archive) as tar:
+        member = tar.getmember("agent-runtime")
+        if not member.isfile():
+            raise RuntimeError("Runtime archive does not contain a regular binary.")
+        extracted = tar.extractfile(member)
+        assert extracted is not None
+        return extracted.read()
 
 
 def engine_home(config: Config) -> Path:
@@ -225,9 +252,11 @@ def install(config: Config, version: str = DEFAULT_VERSION, source: str | None =
                 raise RuntimeError("The supplied binary is not the pinned release. Pass --allow-unpinned to install a build of your own.")
             origin = f"unpinned local build from {Path(source).resolve()}"
     else:
+        key = platform_key()
         if not pins:
-            raise RuntimeError(f"No pinned runtime {version} for {platform_key()}. Pass --source with a local agent-runtime binary.")
-        asset = f"agent-runtime-{version}-{platform_key()}.tar.gz"
+            raise RuntimeError(f"No pinned runtime {version} for {key}. Pass --source with a local agent-runtime binary.")
+        ext = "zip" if key.startswith("windows-") else "tar.gz"
+        asset = f"agent-runtime-{version}-{key}.{ext}"
         url = f"https://github.com/{REPOSITORY}/releases/download/v{version}/{asset}"
         with tempfile.TemporaryDirectory() as scratch:
             archive = Path(scratch) / asset
@@ -236,21 +265,15 @@ def install(config: Config, version: str = DEFAULT_VERSION, source: str | None =
                     out.write(chunk)
             if _sha256(archive) != pins["asset_sha256"]:
                 raise RuntimeError("Downloaded runtime archive failed its checksum.")
-            with tarfile.open(archive) as tar:
-                member = tar.getmember("agent-runtime")
-                if not member.isfile():
-                    raise RuntimeError("Runtime archive does not contain a regular binary.")
-                extracted = tar.extractfile(member)
-                assert extracted is not None
-                data = extracted.read()
+            data = _extract_runtime_binary(archive, key)
             if hashlib.sha256(data).hexdigest() != pins["binary_sha256"]:
                 raise RuntimeError("Runtime binary failed its checksum.")
-    staged = target.with_suffix(".new")
+    staged = target.with_name(target.name + ".new")
     staged.write_bytes(data)
-    os.chmod(staged, 0o755)
+    chmod_private(staged, 0o755)
     os.replace(staged, target)
     record = {"version": version, "origin": origin, "binary_sha256": hashlib.sha256(data).hexdigest(), "platform": platform_key()}
-    (target.parent.parent / "installation.json").write_text(json.dumps(record, indent=2) + "\n")
+    (target.parent.parent / "installation.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     return target
 
 

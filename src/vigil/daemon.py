@@ -32,6 +32,7 @@ from .mcp import McpServer
 from .memory import Memory, owner_work_seen
 from .mind import MIND_INSTRUCTIONS, TOOLS, WAKE_GRACE, WAKE_REFUSED, Mind
 from .monitors import Monitors
+from .oscompat import IS_WINDOWS, FileLock, chmod_private, endpoint_path, write_endpoint
 from .outbox import Outbox
 from .mcp import ToolError
 from .store import Store, now
@@ -57,6 +58,7 @@ class Daemon:
         self._wake = asyncio.Event()
         self._stop = asyncio.Event()
         self._model: str | None = None
+        self._ipc_token: str | None = None
 
     @property
     def outbox(self) -> Outbox:
@@ -77,6 +79,10 @@ class Daemon:
             hello = json.loads(line)
             if not isinstance(hello, dict) or hello.get("vigil") != "attach":
                 raise ValueError("not an attach")
+            if self._ipc_token is not None:
+                supplied = str(hello.get("token") or "")
+                if not secrets.compare_digest(supplied.encode(), self._ipc_token.encode()):
+                    raise ValueError("unauthorized attach")
         except Exception:
             writer.close()
             return
@@ -296,16 +302,45 @@ class Daemon:
 
     # ---- lifecycle -----------------------------------------------------------------
     async def run(self) -> None:
-        import fcntl
-
-        path = self.config.home / "run/daemon.lock"
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with path.open("a") as lease:
-            try:
-                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise RuntimeError("A Vigil daemon is already running for this home.") from None
+        lock = FileLock(self.config.home / "run/daemon.lock")
+        try:
+            lock.__enter__()
+        except BlockingIOError:
+            raise RuntimeError("A Vigil daemon is already running for this home.") from None
+        try:
             await self._run()
+        finally:
+            lock.__exit__(None, None, None)
+
+    async def _start_attach_server(self) -> tuple[asyncio.AbstractServer, Path, str]:
+        if IS_WINDOWS:
+            self._ipc_token = secrets.token_urlsafe(32)
+            server = await asyncio.start_server(self._attach, "127.0.0.1", 0, limit=STREAM_LIMIT)
+            port = server.sockets[0].getsockname()[1]
+            ep = write_endpoint(self.config.home, "127.0.0.1", port, self._ipc_token)
+            return server, ep, f"tcp://127.0.0.1:{port} ({ep})"
+        path = self.config.socket_path
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if path.exists():
+            path.unlink()
+        server = await asyncio.start_unix_server(self._attach, path=str(path), limit=STREAM_LIMIT)
+        chmod_private(path, 0o600)
+        return server, path, str(path)
+
+    def _install_signal_handlers(self, loop: asyncio.AbstractEventLoop) -> None:
+        if IS_WINDOWS:
+            def _handle(_signum: int, _frame: Any) -> None:
+                loop.call_soon_threadsafe(self._stop.set)
+            for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+                sig = getattr(signal, name, None)
+                if sig is not None:
+                    try:
+                        signal.signal(sig, _handle)
+                    except (OSError, ValueError):
+                        pass
+            return
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            loop.add_signal_handler(sig, self._stop.set)
 
     async def _run(self) -> None:
         self.monitors.sync()
@@ -335,19 +370,13 @@ class Daemon:
         await runner.setup()
         await web.TCPSite(runner, "127.0.0.1", self.config.mcp_port).start()
 
-        path = self.config.socket_path
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if path.exists():
-            path.unlink()
-        server = await asyncio.start_unix_server(self._attach, path=str(path), limit=STREAM_LIMIT)
-        os.chmod(path, 0o600)
+        server, cleanup_path, listen_desc = await self._start_attach_server()
 
         loop = asyncio.get_running_loop()
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            loop.add_signal_handler(sig, self._stop.set)
+        self._install_signal_handlers(loop)
         scheduler = asyncio.create_task(self._scheduler())
         monitor_loop = asyncio.create_task(self._monitor_loop())
-        log.info("vigil %s awake for %s: socket %s, mind %s, runtime %s (%s)", __version__, self.config.agent_name, path,
+        log.info("vigil %s awake for %s: socket %s, mind %s, runtime %s (%s)", __version__, self.config.agent_name, listen_desc,
                  self.config.mind_url, self.config.main_runtime, self.engine_model() or "model unknown")
         try:
             await self._stop.wait()
@@ -374,10 +403,11 @@ class Daemon:
             await self.mind.close()
             await self.decider.close()
             await runner.cleanup()
-            try:
-                path.unlink()
-            except OSError:
-                pass
+            for stale in (cleanup_path, endpoint_path(self.config.home)):
+                try:
+                    stale.unlink()
+                except OSError:
+                    pass
             self.store.close()
 
 
