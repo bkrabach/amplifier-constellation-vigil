@@ -79,6 +79,7 @@ foreach ($id in $Identity) { $InitArgs += @("--identity", $id) }
 
 if (-not (Test-Path (Join-Path $HomeDir "vigil.toml"))) {
     & $VigilExe @InitArgs
+    if ($LASTEXITCODE -ne 0) { throw "vigil init failed with exit code $LASTEXITCODE." }
 }
 
 if (-not $NoEngine) {
@@ -87,15 +88,22 @@ if (-not $NoEngine) {
     if ($EngineSource) { $EngArgs += @("--source", $EngineSource) }
     if ($AllowUnpinned) { $EngArgs += "--allow-unpinned" }
     & $VigilExe @EngArgs
+    if ($LASTEXITCODE -ne 0) { throw "vigil engine install failed with exit code $LASTEXITCODE." }
 }
 
 if (-not $NoService) {
     $XmlPath = Join-Path $HomeDir "run\vigil-task.xml"
-    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $XmlPath) | Out-Null
-    & (Join-Path $VenvDir "Scripts\python.exe") -m vigil.installation --home $HomeDir --slug $Slug --platform windows > $XmlPath
+    $WinUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+    & (Join-Path $VenvDir "Scripts\python.exe") -m vigil.installation --home $HomeDir --slug $Slug --platform windows --user $WinUser --output $XmlPath
+    if ($LASTEXITCODE -ne 0) { throw "Failed to render Windows Scheduled Task XML (exit $LASTEXITCODE)." }
     & schtasks /Create /F /TN $TaskName /XML $XmlPath | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "schtasks /Create failed for $TaskName (exit $LASTEXITCODE)." }
     Write-Output "Registered Windows Scheduled Task: $TaskName"
 }
 
 Write-Output "Vigil installed natively at $HomeDir"
-Write-Output "Start daemon now: schtasks /Run /TN $TaskName"
+if ($NoService) {
+    Write-Output "Run daemon manually: `"$VigilExe`" --home `"$HomeDir`" serve"
+} else {
+    Write-Output "Start daemon now: schtasks /Run /TN $TaskName"
+}

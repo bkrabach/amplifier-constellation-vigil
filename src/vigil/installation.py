@@ -26,12 +26,13 @@ def launch_agent(home: Path, slug: str, *, path: str = "/opt/homebrew/bin:/usr/l
     }, sort_keys=True)
 
 
-def windows_task_xml(home: Path, slug: str) -> bytes:
+def windows_task_xml(home: Path, slug: str, *, user_id: str | None = None) -> bytes:
     """Per-user Windows Scheduled Task XML (LogonTrigger + RestartOnFailure, no admin needed)."""
     vigil_exe = escape(str(home / "venv" / "Scripts" / "vigil.exe"))
     home_str = escape(str(home))
     args = escape(f'--home "{home}" serve')
     desc = escape(f"Vigil daemon for {slug}")
+    user_block = f"\n      <UserId>{escape(user_id)}</UserId>" if user_id else ""
     xml = f"""<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
@@ -39,11 +40,11 @@ def windows_task_xml(home: Path, slug: str) -> bytes:
   </RegistrationInfo>
   <Triggers>
     <LogonTrigger>
-      <Enabled>true</Enabled>
+      <Enabled>true</Enabled>{user_block}
     </LogonTrigger>
   </Triggers>
   <Principals>
-    <Principal id="Author">
+    <Principal id="Author">{user_block}
       <LogonType>InteractiveToken</LogonType>
       <RunLevel>LeastPrivilege</RunLevel>
     </Principal>
@@ -80,11 +81,15 @@ def main() -> None:
     parser.add_argument("--home", type=Path, required=True)
     parser.add_argument("--slug", required=True)
     parser.add_argument("--platform", choices=("macos", "windows"), default="macos")
+    parser.add_argument("--user", default=None, help="Windows DOMAIN\\User for LogonTrigger/Principal")
+    parser.add_argument("--output", type=Path, default=None, help="Write exact rendered bytes to this file")
     args = parser.parse_args()
-    if args.platform == "windows":
-        sys.stdout.buffer.write(windows_task_xml(args.home, args.slug))
+    data = windows_task_xml(args.home, args.slug, user_id=args.user) if args.platform == "windows" else launch_agent(args.home, args.slug)
+    if args.output is not None:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_bytes(data)
     else:
-        sys.stdout.buffer.write(launch_agent(args.home, args.slug))
+        sys.stdout.buffer.write(data)
 
 
 if __name__ == "__main__":

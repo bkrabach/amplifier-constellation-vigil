@@ -40,13 +40,14 @@ def _fallback(home: str, reason: str) -> None:
     config = Config.load(home)
     spec = config.runtime(config.main_runtime)
     env = config.runtime_env(spec)
+    if IS_WINDOWS:
+        cwd = spec.cwd if os.path.isdir(spec.cwd) else None
+        rc = subprocess.call(spec.command, env=env, cwd=cwd)
+        os._exit(rc)
     try:
         os.chdir(spec.cwd)
     except OSError:
         pass
-    if IS_WINDOWS:
-        rc = subprocess.call(spec.command, env=env)
-        os._exit(rc)
     os.execvpe(spec.command[0], spec.command, env)
 
 

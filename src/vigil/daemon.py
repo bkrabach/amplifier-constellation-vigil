@@ -302,12 +302,15 @@ class Daemon:
 
     # ---- lifecycle -----------------------------------------------------------------
     async def run(self) -> None:
-        path = self.config.home / "run/daemon.lock"
+        lock = FileLock(self.config.home / "run/daemon.lock")
         try:
-            with FileLock(path):
-                await self._run()
+            lock.__enter__()
         except BlockingIOError:
             raise RuntimeError("A Vigil daemon is already running for this home.") from None
+        try:
+            await self._run()
+        finally:
+            lock.__exit__(None, None, None)
 
     async def _start_attach_server(self) -> tuple[asyncio.AbstractServer, Path, str]:
         if IS_WINDOWS:
