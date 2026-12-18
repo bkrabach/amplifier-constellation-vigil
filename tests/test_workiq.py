@@ -178,24 +178,24 @@ def test_outbox_prunes_only_delivered_history_and_keeps_cursor_watermark(tmp_pat
 
 
 @run_async
-async def test_real_vigil_http_digested_decision_ack_and_resolve(tmp_path):
+async def test_digested_decision_local_ack_and_resolve_with_http_outbox_retired(tmp_path):
     ensure_layout(tmp_path)
     config = Config(tmp_path, {"agent": {"timezone": "UTC"}, "mind": {"dream_at": "off"}})
-    config.write_secret("outbox-token", "private-outbox-token")
+    config.write_secret("control-token", "private-control-token")
     daemon = Daemon(config)
     try:
         ident = daemon.outbox.emit("decision", "Pick", "data", options=["A", "B"], exception=True)
         daemon.store.run("UPDATE outbox SET state='digested' WHERE id=?", (ident,))
+        receipt = daemon.outbox.transition(ident, "ack")
+        assert receipt["state"] == "digested" and receipt["acked_at"]
+        resolved = daemon.outbox.transition(ident, "resolve", {"choice": "B"})
+        assert resolved["state"] == "resolved" and resolved["resolution"] == {"choice": "B"}
         app = web.Application()
         app.add_routes(daemon.proactive_routes())
         async with TestClient(TestServer(app)) as client:
-            headers = {"Authorization": "Bearer private-outbox-token"}
-            reply = await client.post(f"/outbox/{ident}/ack", json={}, headers=headers)
-            receipt = (await reply.json())["item"]
-            assert reply.status == 200 and receipt["state"] == "digested" and receipt["acked_at"]
-            reply = await client.post(f"/outbox/{ident}/resolve", json={"choice": "B"}, headers=headers)
-            assert reply.status == 200
-            assert (await reply.json())["item"]["resolution"] == {"choice": "B"}
+            headers = {"Authorization": "Bearer private-control-token"}
+            assert (await client.post(f"/outbox/{ident}/ack", json={}, headers=headers)).status == 404
+            assert (await client.post(f"/outbox/{ident}/resolve", json={"choice": "B"}, headers=headers)).status == 404
     finally:
         daemon.store.close()
 

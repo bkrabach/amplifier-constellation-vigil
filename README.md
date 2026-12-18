@@ -155,20 +155,16 @@ The four new fixed mind tools change a session's cached tool prefix once. Deploy
 
 Sender exceptions match an operator-selected `sender_path` in a source reply; keyword exceptions are literal case-insensitive matches in compared source data. Either may bypass quiet hours/caps for an interrupt. They are empty by default and may be influenced by source content: enable narrowly and expect possible false positives. Models cannot supply the exception verdict. Exceptions grant notification priority only, never write authority.
 
-The outbox rechecks quiet hours at polling, coalesces a suspended laptop's backlog into bounded digests (20 items / 60 KB of previews maximum), and schedules overflow for the next briefing. Original rows remain accessible by id. Acknowledging a digest does not resolve its decisions. No adapter, push notification, Slack DM, Companion prompt or Tempo delivery is implicit; a paired experience must implement intake.
+Staged monitor and mind items stay internal to Vigil's local SQLite store and are surfaced in owner-private turns via the Connection's `requested return` / follow-up wake path (or on next contact), with no external HTTP polling surface. The staging store rechecks quiet hours when flushing due items, coalesces a suspended laptop's backlog into bounded digests (20 items / 60 KB of previews maximum), and schedules overflow for the next briefing. Original rows remain accessible by id. Acknowledging a digest does not resolve its decisions. No push notification or unprompted injection into connector-owned sessions is implicit.
 
-The HTTP API binds only to `127.0.0.1:<server.mcp_port>`:
+The loopback control HTTP API binds only to `127.0.0.1:<server.mcp_port>` and authenticates with `Authorization: Bearer <secrets/control-token>` (generated at first daemon startup in a private file; never hand it to a runtime or store it in a URL):
 
 | Request | Result |
 | --- | --- |
 | `GET /status` | Schema-1 update-provider status; no model/session creation. |
-| `GET /outbox?after=0&limit=50` | `{schema:1, items:[...], next_after:id|null}`; id-ordered pending/acked items. Limit is capped at 100. `include_quiet=true` includes FYIs. |
-| `GET /outbox/{id}` | `{item:...}` including the original behind a digest or a resolved card. |
-| `POST /outbox/{id}/ack` | `{item:...}`; an idempotent local delivery receipt, not reading/completion proof. |
-| `POST /outbox/{id}/resolve` | `{item:...}`; JSON `{"choice":"an exact listed option","notes":"optional"}`. First resolution wins; a conflicting retry fails. No external action is executed. |
-| `GET /control/monitors` | Source-free operational status (control token only). |
+| `GET /control/monitors` | Source-free operational status. |
 
-Use `Authorization: Bearer TOKEN`: privately pair **`secrets/outbox-token`** with the experience; `control-token` also works but grants wider daemon administration and should not be shared. Tokens are generated at first daemon startup, live only in private files and can be rotated there. Never hand them to a runtime or store them in a URL. A consumer deduplicates by `(enrolled Vigil identity, item.id)`, preserves its own durable cursor, treats `body`/digest previews as untrusted display-only content, and notifies only when `notify = true`. Only `is_digest = true` identifies a generated digest; its typed `digest_items` contain original ids, kinds, titles, preview bodies, options, `preview_truncated` and `untrusted`. Ordinary body text that resembles JSON is not a digest. Refresh individual ids to observe changes after the new-item cursor has advanced. There is no cross-device delivery lease in this slice: designate one notification adapter or coordinate delivery in the experience.
+Staged outbox items are not exposed over HTTP. Operators can inspect, acknowledge, or resolve local staged items directly from the SQLite store with `vigil outbox`, and the agent reads them in owner-private turns via `mind_outbox_list`. Only `is_digest = true` identifies a generated digest; its typed `digest_items` contain original ids, kinds, titles, preview bodies, options, `preview_truncated` and `untrusted`. Ordinary body text that resembles JSON is not a digest.
 
 ```sh
 vigil --home HOME monitors --json
@@ -351,7 +347,7 @@ Logs are in `logs/` under the home: `vigil.log` for the daemon, `shim.log` for b
 
 ## Limits to know about
 
-- **Experiences decide when the agent may speak.** The private polling outbox does not inject messages into live conversations. Existing connector follow-up tools and next-contact delivery continue unchanged; an experience must explicitly pair an intake adapter to present proactive owner items.
+- **Experiences decide when the agent may speak.** Staged monitor items stay internal to Vigil's mind and never inject unprompted messages into connector-owned sessions. They surface in owner-private conversations via the Connection's `requested return` / follow-up wake tools or on next contact.
 - **Practice stays in practice.** List test workspaces and scratch worlds under `mind.rehearsal_places` (place-key and account prefixes, for example `["slack:T0TEST", "minecraft:scratch"]`). What the agent learns there never surfaces in other places, is not consolidated into lasting notes, and people met only there are strangers elsewhere. The owner can still look it up by asking in private.
 - **Shared memory needs someone in common.** A shared-space memory surfaces in another place only when a person present was part of it, which across surfaces requires their accounts to be linked. `mind.cross_space = "hints"` or `"strict"` narrows this.
 - **Session options.** Per-turn effort selection applies to runtimes that expose a `thought_level` session option, which the native engine does.

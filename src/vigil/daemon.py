@@ -34,7 +34,6 @@ from .mind import MIND_INSTRUCTIONS, TOOLS, WAKE_GRACE, WAKE_REFUSED, Mind
 from .monitors import Monitors
 from .oscompat import IS_WINDOWS, FileLock, chmod_private, endpoint_path, write_endpoint
 from .outbox import Outbox
-from .mcp import ToolError
 from .store import Store, now
 
 log = logging.getLogger("vigil")
@@ -99,11 +98,6 @@ class Daemon:
         header = request.headers.get("Authorization", "")
         return bool(expected) and secrets.compare_digest(header.encode(), f"Bearer {expected}".encode())
 
-    def _outbox_authorized(self, request: web.Request) -> bool:
-        token = self.config.secret("outbox-token")
-        header = request.headers.get("Authorization", "")
-        return self._authorized(request) or (bool(token) and secrets.compare_digest(header.encode(), f"Bearer {token}".encode()))
-
     def self_status(self) -> dict[str, Any]:
         installed = engine.installation_status(self.config)
         procs = [link.runtime for link in self.links.values()] + list(self.mind.home.procs.values())
@@ -134,41 +128,9 @@ class Daemon:
         }
 
     async def _public_status(self, request: web.Request) -> web.Response:
-        if not self._outbox_authorized(request):
+        if not self._authorized(request):
             return web.json_response({"error": "unauthorized"}, status=401)
         return web.json_response(self.self_status())
-
-    async def _outbox(self, request: web.Request) -> web.Response:
-        if not self._outbox_authorized(request):
-            return web.json_response({"error": "unauthorized"}, status=401)
-        try:
-            items = self.outbox.listing(after=max(0, int(request.query.get("after", 0))),
-                                        limit=int(request.query.get("limit", 50)),
-                                        include_quiet=request.query.get("include_quiet") == "true")
-        except ValueError:
-            return web.json_response({"error": "invalid pagination"}, status=400)
-        return web.json_response({"schema": 1, "items": items, "next_after": items[-1]["id"] if items else None})
-
-    async def _outbox_change(self, request: web.Request) -> web.Response:
-        if not self._outbox_authorized(request):
-            return web.json_response({"error": "unauthorized"}, status=401)
-        try:
-            body = await request.json() if request.can_read_body else {}
-            if not isinstance(body, dict) or set(body) - {"choice", "notes"} or len(json.dumps(body)) > 16000 or any(not isinstance(v, str) for v in body.values()):
-                raise ValueError("Invalid resolution")
-            result = self.outbox.transition(int(request.match_info["id"]), request.match_info["action"], body)
-        except (ValueError, ToolError):
-            return web.json_response({"error": "invalid item or resolution; decisions require a listed choice"}, status=400)
-        return web.json_response({"item": result}, status=200 if result else 404)
-
-    async def _outbox_item(self, request: web.Request) -> web.Response:
-        if not self._outbox_authorized(request):
-            return web.json_response({"error": "unauthorized"}, status=401)
-        try:
-            item = self.outbox.get(int(request.match_info["id"]))
-        except (ValueError, ToolError):
-            return web.json_response({"error": "invalid id"}, status=400)
-        return web.json_response({"item": item}, status=200 if item else 404)
 
     async def _monitors(self, request: web.Request) -> web.Response:
         if not self._authorized(request):
@@ -178,9 +140,7 @@ class Daemon:
             "SELECT id,state,next_run,last_checked,last_fingerprint,last_error FROM monitors ORDER BY id")]})
 
     def proactive_routes(self) -> list[web.RouteDef]:
-        return [web.get("/status", self._public_status), web.get("/outbox", self._outbox),
-                web.get("/outbox/{id}", self._outbox_item),
-                web.post("/outbox/{id}/{action:ack|resolve}", self._outbox_change),
+        return [web.get("/status", self._public_status),
                 web.get("/control/monitors", self._monitors)]
 
     async def _status(self, request: web.Request) -> web.Response:
@@ -351,8 +311,6 @@ class Daemon:
         if not self.config.secret("control-token"):
             import secrets as pysecrets
             self.config.write_secret("control-token", pysecrets.token_urlsafe(32))
-        if not self.config.secret("outbox-token"):
-            self.config.write_secret("outbox-token", secrets.token_urlsafe(32))
 
         app = web.Application(client_max_size=4 * 1024 * 1024)
         mcp = McpServer(TOOLS, self.mind.valid_token, self.mind.call, MIND_INSTRUCTIONS)
