@@ -154,7 +154,7 @@ $VIGIL --home $H status</code></pre>
       <h2 id="limits-title">What to know first</h2>
       <p>Vigil is a young project, at version 0.1.34. These are its real edges today.</p>
       <dl>
-        <div><dt>Experiences decide when the agent speaks</dt><dd>The private owner outbox supports paired polling intake, not unsolicited prompts in live connector sessions. Optional read-only source monitors stay quiet when compared values are unchanged. A consumer must implement intake; an outbox receipt is not proof of a notification or human reading.</dd></div>
+        <div><dt>Experiences decide when the agent speaks</dt><dd>Staged monitor items stay internal to Vigil's mind and are surfaced in owner-private turns via the Connection's requested-return and follow-up paths, never by injecting unsolicited prompts into connector-owned sessions. Optional read-only source monitors stay quiet when compared values are unchanged, and a local ack or resolution is not proof of external action or human reading.</dd></div>
         <div><dt>Shared memory needs someone in common</dt><dd>A memory from a shared space surfaces in another place only when a person present was part of it. Across surfaces that requires their accounts to be linked, and Vigil links them only on evidence a surface can vouch for.</dd></div>
         <div><dt>Private assistant is opt-in</dt><dd>The personal-assistant profile defaults to strict cross-space privacy, private commitments and a conservative attention budget. Linux keeps systemd units; macOS has LaunchAgent generation and verified Runtime hashes, not signed/notarized bundles or a live migration certification. See the README for enrollment and remaining checks.</dd></div>
       </dl>

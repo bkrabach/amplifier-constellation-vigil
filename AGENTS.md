@@ -19,7 +19,7 @@ Vigil is an always-on engine for a Constellation Agent Instance. Read [README.md
 | `src/vigil/engine.py` | Installing and configuring the native runtime. |
 | `src/vigil/github.py` | The agent's read access to GitHub: identity, the repository list, the audience rule, five tools. |
 | `src/vigil/monitors.py` | Operator-enrolled read-only source checks, deterministic comparisons, isolated optional drafts. |
-| `src/vigil/commitments.py`, `outbox.py`, `personal_tools.py` | Audience-filtered commitments, private budgeted delivery, fixed personal tool schemas. |
+| `src/vigil/commitments.py`, `outbox.py`, `personal_tools.py` | Audience-filtered commitments, internal budgeted owner staging (SQLite only; surfaced via Connection `requested return` / follow-up turns, no HTTP polling), fixed personal tool schemas. |
 | `src/vigil/installation.py` | Standard-library LaunchAgent renderer used by the installer and dry-run. |
 | `src/vigil/daemon.py`, `cli.py`, `config.py`, `store.py`, `mcp.py` | Wiring, commands, configuration, SQLite, MCP over HTTP. |
 

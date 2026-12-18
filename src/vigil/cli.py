@@ -187,15 +187,37 @@ def _control(args: argparse.Namespace, path: str, method: str = "GET", body: dic
 
 def cmd_proactive(args: argparse.Namespace) -> None:
     if args.command == "monitors":
-        result = _control(args, "/control/monitors")
-    else:
+        print(json.dumps(_control(args, "/control/monitors"), indent=2))
+        return
+    from .config import Config
+    from .mcp import ToolError
+    from .outbox import Outbox
+    from .store import Store
+
+    config = Config.load(args.home)
+    store = Store(config.db_path)
+    try:
+        outbox = Outbox(config, store)
         if args.action == "list":
-            result = _control(args, f"/outbox?after={args.after}&limit={args.limit}&include_quiet=true")
+            items = outbox.listing(after=max(0, args.after), limit=args.limit,
+                                   include_quiet=True, include_deferred=True)
+            result: dict = {"schema": 1, "items": items, "next_after": items[-1]["id"] if items else None}
         else:
             if args.id is None:
                 sys.exit("show/ack/resolve requires --id.")
-            result = _control(args, f"/outbox/{args.id}") if args.action == "show" else _control(
-                args, f"/outbox/{args.id}/{args.action}", "POST", {"choice": args.choice} if args.choice else {})
+            try:
+                if args.action == "show":
+                    item = outbox.get(args.id)
+                else:
+                    body = {"choice": args.choice} if args.choice else {}
+                    item = outbox.transition(args.id, args.action, body)
+            except (ValueError, ToolError) as error:
+                sys.exit(str(error))
+            if item is None:
+                sys.exit(f"Outbox item {args.id} not found.")
+            result = {"item": item}
+    finally:
+        store.close()
     print(json.dumps(result, indent=2))
 
 
@@ -476,7 +498,7 @@ def main() -> None:
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_proactive)
 
-    p = sub.add_parser("outbox", help="inspect, acknowledge, or resolve owner delivery items")
+    p = sub.add_parser("outbox", help="inspect, acknowledge, or resolve local staged owner items")
     p.add_argument("action", nargs="?", choices=["list", "show", "ack", "resolve"], default="list")
     p.add_argument("--id", type=int)
     p.add_argument("--choice")

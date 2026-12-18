@@ -468,40 +468,35 @@ def test_monitor_config_validation(config, store, item):
         make_monitors(config, store, [base | item])
 
 
-def test_outbox_http_auth_paging_ack_resolve_and_status(config):
+def test_status_and_monitors_auth_and_outbox_http_retired(config):
     async def scenario():
         daemon = Daemon(config)
         config.write_secret("control-token", "control")
-        config.write_secret("outbox-token", "paired-experience")
+        config.write_secret("outbox-token", "stale-paired-experience")
         app = web.Application()
         app.add_routes(daemon.proactive_routes())
         try:
             async with TestClient(TestServer(app)) as client:
-                for route in ("/status", "/outbox", "/control/monitors"):
+                for route in ("/status", "/control/monitors"):
                     assert (await client.get(route)).status == 401
-                paired = {"Authorization": "Bearer paired-experience"}
-                report = await (await client.get("/status", headers=paired)).json()
+                stale = {"Authorization": "Bearer stale-paired-experience"}
+                assert (await client.get("/status", headers=stale)).status == 401
+                assert (await client.get("/control/monitors", headers=stale)).status == 401
+                control = {"Authorization": "Bearer control"}
+                report = await (await client.get("/status", headers=control)).json()
                 assert report["safe_idle"] and report["daemon_pid"] == os.getpid()
                 assert report["pinned_runtime"]["version"] == "0.15.21"
                 daemon.monitors.active = True
-                assert not (await (await client.get("/status", headers=paired)).json())["safe_idle"]
+                assert not (await (await client.get("/status", headers=control)).json())["safe_idle"]
                 daemon.monitors.active = False
-                assert (await client.get("/control/monitors", headers=paired)).status == 401
+                assert (await client.get("/control/monitors", headers=control)).status == 200
                 first = daemon.outbox.emit("decision", "Choose", "Options", options=["A", "B"], exception=True)
-                second = daemon.outbox.emit("interrupt", "Urgent", "Details", exception=True)
-                page = await (await client.get("/outbox?limit=1", headers=paired)).json()
-                assert len(page["items"]) == 1 and page["next_after"] == first
-                page = await (await client.get(f"/outbox?after={first}", headers=paired)).json()
-                assert page["items"][0]["id"] == second
-                assert (await client.post(f"/outbox/{first}/ack")).status == 401
-                ack = await (await client.post(f"/outbox/{first}/ack", headers=paired)).json()
-                assert ack["item"]["state"] == "acked"
-                assert (await client.post(f"/outbox/{first}/resolve", headers=paired, json={"choice": "C"})).status == 400
-                resolved = await (await client.post(f"/outbox/{first}/resolve", headers=paired, json={"choice": "B"})).json()
-                assert resolved["item"]["resolution"] == {"choice": "B"}
-                assert (await client.post("/outbox/999/ack", headers=paired)).status == 404
-                assert (await client.post("/outbox/not-an-id/ack", headers=paired)).status == 400
-                assert (await client.get("/outbox?limit=nan", headers=paired)).status == 400
+                assert daemon.outbox.get(first)["state"] == "pending"
+                # External HTTP outbox polling surface is retired (404 even with control token).
+                assert (await client.get("/outbox", headers=control)).status == 404
+                assert (await client.get(f"/outbox/{first}", headers=control)).status == 404
+                assert (await client.post(f"/outbox/{first}/ack", headers=control)).status == 404
+                assert (await client.post(f"/outbox/{first}/resolve", headers=control, json={"choice": "B"})).status == 404
         finally:
             await daemon.mind.close()
             await daemon.decider.close()
@@ -645,18 +640,48 @@ def test_status_gate_includes_background_and_preparing_work(config, monkeypatch)
         daemon.store.close()
 
 
-def test_monitors_outbox_cli_entrypoints(config, monkeypatch, capsys):
+def test_monitors_outbox_cli_entrypoints(config, store, monkeypatch, capsys):
+    (config.home / "vigil.toml").write_text('[agent]\nname="Assistant"\ntimezone="UTC"\n', encoding="utf-8")
+    outbox = Outbox(config, store)
+    first = outbox.emit("decision", "Choose", "Options", options=["A", "B"], exception=True)
+    second = outbox.emit("briefing", "Staged brief", "Deferred snapshot")
+
     calls = []
     monkeypatch.setattr(cli, "_control", lambda args, path, method="GET", body=None: calls.append((path, method, body)) or {"ok": True})
-    for command in (["monitors", "--json"], ["outbox"], ["outbox", "show", "--id", "7"],
-                    ["outbox", "ack", "--id", "7"], ["outbox", "resolve", "--id", "7", "--choice", "A"]):
-        monkeypatch.setattr("sys.argv", ["vigil", "--home", str(config.home), *command])
+
+    monkeypatch.setattr("sys.argv", ["vigil", "--home", str(config.home), "monitors", "--json"])
+    cli.main()
+    assert json.loads(capsys.readouterr().out) == {"ok": True}
+
+    monkeypatch.setattr("sys.argv", ["vigil", "--home", str(config.home), "outbox"])
+    cli.main()
+    listed = json.loads(capsys.readouterr().out)
+    assert [item["id"] for item in listed["items"]] == [first, second]
+    assert listed["next_after"] == second
+
+    monkeypatch.setattr("sys.argv", ["vigil", "--home", str(config.home), "outbox", "show", "--id", str(first)])
+    cli.main()
+    assert json.loads(capsys.readouterr().out)["item"]["id"] == first
+
+    monkeypatch.setattr("sys.argv", ["vigil", "--home", str(config.home), "outbox", "ack", "--id", str(first)])
+    cli.main()
+    assert json.loads(capsys.readouterr().out)["item"]["state"] == "acked"
+
+    monkeypatch.setattr("sys.argv", ["vigil", "--home", str(config.home), "outbox", "resolve", "--id", str(first), "--choice", "A"])
+    cli.main()
+    resolved = json.loads(capsys.readouterr().out)["item"]
+    assert resolved["state"] == "resolved" and resolved["resolution"] == {"choice": "A"}
+
+    # Invalid decision choice and missing item fail cleanly via SystemExit.
+    monkeypatch.setattr("sys.argv", ["vigil", "--home", str(config.home), "outbox", "resolve", "--id", str(first), "--choice", "B"])
+    with pytest.raises(SystemExit):
         cli.main()
-    assert calls[0][0] == "/control/monitors"
-    assert calls[2] == ("/outbox/7", "GET", None)
-    assert calls[3] == ("/outbox/7/ack", "POST", {})
-    assert calls[4] == ("/outbox/7/resolve", "POST", {"choice": "A"})
-    assert capsys.readouterr().out.count('"ok": true') == 5
+    monkeypatch.setattr("sys.argv", ["vigil", "--home", str(config.home), "outbox", "show", "--id", "999999"])
+    with pytest.raises(SystemExit, match="not found"):
+        cli.main()
+
+    # `vigil outbox` reads/updates SQLite directly and never calls the HTTP control endpoint.
+    assert calls == [("/control/monitors", "GET", None)]
 
 
 @pytest.mark.parametrize("native,allowed", [({}, True), ({"tools": [{"type": "web_search"}]}, False), ({"computer": {}}, False)])
@@ -719,7 +744,11 @@ def test_real_daemon_structured_turns_private_tool_boundary_and_cli_status(run):
             # Status makes an ordinary HTTP read, never a new ACP/model turn.
             await asyncio.to_thread(cli.cmd_self_status, argparse.Namespace(home=str(config.home), json=True))
             assert len(daemon.store.q("SELECT id FROM events")) == current_events
-            assert config.secret("outbox-token") and config.secret("outbox-token") != config.secret("control-token")
+            control_token = config.secret("control-token")
+            assert control_token and config.secret("outbox-token") is None
+            async with http.get(f"http://127.0.0.1:{config.mcp_port}/outbox",
+                                headers={"Authorization": f"Bearer {control_token}"}) as response:
+                assert response.status == 404
         await client.close()
     run(scenario)
 
@@ -768,7 +797,7 @@ def test_mind_schedule_exposes_proactive_config_safely_and_outbox_list_shows_def
 
         outbox = Outbox(cfg, store)
         deferred_id = outbox.emit("briefing", "workiq-inbox", "Staged inbox snapshot", untrusted=True)
-        # External polling must still withhold deferred items until available_at.
+        # Default listing still withholds deferred items until available_at.
         assert outbox.listing() == []
 
         memory = Memory(store, cfg)
