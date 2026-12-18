@@ -216,7 +216,11 @@ SPEECH_TOOLS = {"minecraft": ("minecraft", frozenset({"chat", "tell"}))}
 #: connector's tool server starts with, the tool, and whether the tool is newer than
 #: some versions of the connector. A newer one is looked for before it is relied on,
 #: and may be called outside a turn in that conversation.
-WAKE_TOOLS = {"slack": ("slack", "slack_follow_up", True), "minecraft": ("minecraft", "follow_up", True)}
+WAKE_TOOLS = {
+    "slack": ("slack", "slack_follow_up", True),
+    "minecraft": ("minecraft", "follow_up", True),
+    "direct": ("amplifier", "requested_return_schedule", True),
+}
 #: A wake tool that keeps no time: asked, the connector sends the conversation one
 #: prompt at once, and Vigil keeps the time. It is used where a connector's tool
 #: server lists it. The game connector plans nothing since its PR 162, and this is
@@ -341,12 +345,14 @@ class Turn:
         if name and name not in self.tools:
             self.tools.append(name)
         if ("slack_follow_up" in name or "slack follow up" in name.lower()
+                or "requested_return_schedule" in name
                 or self.speech_server == "minecraft" and raw.get("server") in (None, "minecraft") and re.fullmatch(r"(?:.*[.:]|.*__)?follow_up", name)):
-            # The connector keeps one reminder for the conversation, and the agent set it.
+            # The connector keeps a reminder for the conversation, and the agent set it.
             self.own_follow_up = True
             asked = raw.get("arguments") if isinstance(raw.get("arguments"), dict) else raw
-            if isinstance(asked.get("after_seconds"), (int, float)) and not isinstance(asked.get("after_seconds"), bool):
-                self.own_follow_up_after = float(max(0, min(3600, asked["after_seconds"])))
+            raw_after = asked.get("afterSeconds") if "afterSeconds" in asked else asked.get("after_seconds")
+            if isinstance(raw_after, (int, float)) and not isinstance(raw_after, bool):
+                self.own_follow_up_after = float(max(0, min(3600, raw_after)))
         call = str(update.get("toolCallId") or "")
         if call and name in self.speech_tools and raw.get("server") in (None, self.speech_server):
             args = raw.get("arguments") if isinstance(raw.get("arguments"), dict) else raw
@@ -1184,9 +1190,20 @@ class Mind:
             return True
         if tending and armed and now() < armed + WAKE_GRACE:
             return True  # one is set, or is waiting for the connector to admit it
-        goal = f"[vigil:wake:{secrets.token_hex(5)}] Return to this conversation when something you are holding for it is due. Stay quiet if nothing is ready."
+        wake_id = secrets.token_hex(5)
+        goal = f"[vigil:wake:{wake_id}] Return to this conversation when something you are holding for it is due. Stay quiet if nothing is ready."
+        if tool == "requested_return_schedule":
+            after = max(10, after)
+            fire_at = now() + after
+            call_args: dict[str, Any] = {
+                "requestId": f"vigil-wake-{wake_id}",
+                "afterSeconds": after,
+                "purpose": goal,
+            }
+        else:
+            call_args = {"after_seconds": after, "goal": goal}
         try:
-            result = await call_tool(self.http, server, tool, {"after_seconds": after, "goal": goal}, timeout=5.0)
+            result = await call_tool(self.http, server, tool, call_args, timeout=5.0)
             if result.get("isError"):
                 # A refusal is an answer (the conversation is stopped, or has effects
                 # to settle): nothing is set, and recording it as set would hide that.
