@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 
 from .config import Config
 from .mcp import ToolError
-from .outbox import Outbox, clock, next_wall
+from .outbox import BRIEFING_PAUSED_AT, Outbox, clock, next_wall
 from .store import Store, now
 
 WAKE_REFUSED_PREFIX = "wake_refused:"
@@ -97,7 +97,8 @@ def _next_monitor_run(item: dict[str, Any], config: Config, stamp: float) -> flo
 def _realign_deferred_outbox(config: Config, store: Store, stamp: float) -> None:
     """Re-align deferred outbox items to the new digest window and preserve monitor coalescing keys."""
     outbox = Outbox(config, store)
-    new_avail = outbox.next_digest(stamp)
+    next_at = outbox.next_digest(stamp)
+    new_avail = BRIEFING_PAUSED_AT if next_at is None else next_at
     new_window = int(new_avail)
     store.run("BEGIN IMMEDIATE")
     try:
@@ -147,8 +148,8 @@ def _validate_attention_update(config: Config, store: Store, args: dict[str, Any
             changed = True
     if "briefing_times" in args:
         times = args["briefing_times"]
-        if not isinstance(times, list) or not 1 <= len(times) <= 8:
-            raise ToolError("briefing_times must be a list of 1 to 8 HH:MM strings.")
+        if not isinstance(times, list) or not 0 <= len(times) <= 8:
+            raise ToolError("briefing_times must be a list of 0 to 8 HH:MM strings.")
         normalized_times: list[str] = []
         for entry in times:
             if not isinstance(entry, str):
@@ -465,7 +466,7 @@ def brief_line(config: Config, store: Store, *, stamp: float | None = None) -> s
         parts.append(f"{len(labels)} monitor{'s' if len(labels) != 1 else ''} ({shown})")
     try:
         attn = Outbox(config, store).schedule_summary(stamp=stamp)
-        parts.append("briefings " + ", ".join(attn["briefing_times"]))
+        parts.append("briefings " + (", ".join(attn["briefing_times"]) if attn["briefing_times"] else "off"))
         parts.append(f"quiet {attn['quiet_hours_start']}–{attn['quiet_hours_end']}")
     except Exception:
         pass

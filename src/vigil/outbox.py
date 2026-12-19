@@ -16,6 +16,9 @@ from .mcp import ToolError
 from .store import Store, now
 
 KINDS = ("briefing", "decision", "interrupt", "fyi")
+# Sentinel `available_at` timestamp (2100-01-01T00:00:00Z) used while `briefing_times = []`
+# pauses scheduled digests. Re-enabling any briefing time immediately realigns deferred items.
+BRIEFING_PAUSED_AT = 4102444800.0
 
 
 def clock(value: str) -> tuple[int, int]:
@@ -75,8 +78,8 @@ class Outbox:
         self.start = clock(self.budget.get("quiet_hours_start", "20:00"))
         self.end = clock(self.budget.get("quiet_hours_end", "08:00"))
         self.times = self.budget.get("briefing_times", ["08:00", "16:00"])
-        if not isinstance(self.times, list) or not self.times:
-            raise ValueError("briefing_times must contain at least one HH:MM.")
+        if not isinstance(self.times, list):
+            raise ValueError("briefing_times must be a list of HH:MM strings.")
         for value in self.times:
             clock(value)
         self.cap = self.budget.get("max_interrupts_per_day", 3)
@@ -86,7 +89,8 @@ class Outbox:
             values = self.budget.get(name, [])
             if not isinstance(values, list) or any(not isinstance(value, str) or not value.strip() for value in values):
                 raise ValueError(f"{name} must be a list of nonempty strings.")
-        self.next_digest(now())  # reject an unreachable digest schedule at startup
+        if self.times:
+            self.next_digest(now())  # reject an unreachable digest schedule at startup
 
     def source_exception(self, sender: str, compared: str) -> bool:
         """Owner-opted source policy for *notification only*, never execution authority.
@@ -105,12 +109,24 @@ class Outbox:
         return (self.start <= value < self.end) if self.start < self.end else (
             value >= self.start or value < self.end) if self.start != self.end else False
 
-    def next_digest(self, stamp: float) -> float:
+    def quiet_end(self, stamp: float) -> float:
+        """Next timestamp when quiet hours end (or `stamp` if not currently quiet)."""
+        if not self.quiet(stamp):
+            return stamp
+        return next_wall(stamp, [f"{self.end[0]:02d}:{self.end[1]:02d}"], self.zone)
+
+    def next_digest(self, stamp: float) -> float | None:
+        if not self.times:
+            return None
         for _ in range(16):
             stamp = next_wall(stamp, self.times, self.zone)
             if not self.quiet(stamp):
                 return stamp
         raise ValueError("All briefing_times fall in quiet hours.")
+
+    def _deferred_at(self, stamp: float) -> float:
+        target = self.next_digest(stamp)
+        return BRIEFING_PAUSED_AT if target is None else target
 
     def emit(self, kind: str, title: str, body: str, *, options: list[str] | None = None,
              dedup: str | None = None, stamp: float | None = None,
@@ -145,7 +161,7 @@ class Outbox:
             interrupting = kind in ("interrupt", "decision")
             defer = not exception and (self.quiet(stamp) or (interrupting and spent >= self.cap))
             state = "deferred" if kind == "briefing" or (kind != "fyi" and defer) else "pending"
-            available = self.next_digest(stamp) if state == "deferred" else stamp
+            available = self._deferred_at(stamp) if state == "deferred" else stamp
             if state == "deferred" and coalesce_key:
                 # Replace the latest deferred snapshot for the same monitor/digest window
                 # rather than stacking duplicate raw blobs overnight.
@@ -179,7 +195,7 @@ class Outbox:
         if self.quiet(stamp):
             # Recheck at the delivery boundary, including items staged before laptop sleep.
             self.store.run("UPDATE outbox SET state='deferred',available_at=? WHERE state='pending' AND kind!='fyi' AND exception=0",
-                           (self.next_digest(stamp),))
+                           (self._deferred_at(stamp),))
             return
         self.store.run("BEGIN IMMEDIATE")
         try:
@@ -190,7 +206,7 @@ class Outbox:
             for row in self.store.q("SELECT id FROM outbox WHERE state='pending' AND counts_interrupt=1 AND exception=0 "
                                     "AND interrupt_day!=? AND available_at<=? ORDER BY id", (day, stamp)):
                 if spent >= self.cap:
-                    self.store.run("UPDATE outbox SET state='deferred',available_at=? WHERE id=?", (self.next_digest(stamp), row["id"]))
+                    self.store.run("UPDATE outbox SET state='deferred',available_at=? WHERE id=?", (self._deferred_at(stamp), row["id"]))
                 else:
                     self.store.run("UPDATE outbox SET interrupt_day=? WHERE id=?", (day, row["id"]))
                     spent += 1
@@ -214,7 +230,7 @@ class Outbox:
                     self.store.run("UPDATE outbox SET state='digested',digest_id=? WHERE id=?", (ident, row["id"]))
                 # A large backlog produces at most one bounded digest per scheduled time.
                 self.store.run("UPDATE outbox SET available_at=? WHERE state='deferred' AND available_at<=?",
-                               (self.next_digest(stamp), stamp))
+                               (self._deferred_at(stamp), stamp))
             self.store.run("COMMIT")
         except BaseException:
             self.store.run("ROLLBACK")
@@ -301,16 +317,25 @@ class Outbox:
             if item["exception"] or not in_quiet:
                 wait = max(0.0, float(item["available_at"]) - at)
             else:
-                wait = max(0.0, self.next_digest(at) - at)
+                target = self.next_digest(at)
+                wait = max(0.0, (target if target is not None else self.quiet_end(at)) - at)
             soonest = wait if soonest is None else min(soonest, wait)
         for row in self.store.q("SELECT * FROM outbox WHERE state='deferred' ORDER BY available_at ASC"):
             item = self.decode(row, stamp=at)
             if self._is_woken(item, seen):
                 continue
             avail = float(item["available_at"])
+            if avail >= BRIEFING_PAUSED_AT:
+                continue  # briefings are paused; do not schedule a proactive wake for deferred items
             # If a deferred item became stale before quiet hours started (e.g. laptop sleep),
             # do not return 0 during quiet hours; wait until the next eligible digest window.
-            effective_at = self.next_digest(at) if (in_quiet and avail <= at) else avail
+            if in_quiet and avail <= at:
+                target = self.next_digest(at)
+                if target is None:
+                    continue
+                effective_at = target
+            else:
+                effective_at = avail
             wait = max(0.0, effective_at - at)
             soonest = wait if soonest is None else min(soonest, wait)
             break
@@ -353,7 +378,7 @@ class Outbox:
             "quiet_hours_end": f"{self.end[0]:02d}:{self.end[1]:02d}",
             "in_quiet_hours": self.quiet(at),
             "briefing_times": list(self.times),
-            "next_briefing_at": dt.datetime.fromtimestamp(next_at, self.zone).isoformat(timespec="seconds"),
+            "next_briefing_at": dt.datetime.fromtimestamp(next_at, self.zone).isoformat(timespec="seconds") if next_at is not None else None,
             "max_interrupts_per_day": self.cap,
             "interrupts_used_today": spent,
             "outbox_pending": counts.get("pending", 0),

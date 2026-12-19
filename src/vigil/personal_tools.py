@@ -55,7 +55,7 @@ TOOLS = [
     },
     {
         "name": "mind_schedule_update",
-        "description": "Only in an owner-private conversation when the owner asks: update Vigil's bounded schedule overrides — briefing_times (1-8 HH:MM), quiet_hours_start/quiet_hours_end (HH:MM), dream_at (HH:MM or 'off'), or pause/resume/retune an existing monitor (interval_minutes 5-1440 or daily_at HH:MM). Set reset=true to restore vigil.toml defaults. Cannot add monitors, change credentials/sources, or raise max_interrupts_per_day.",
+        "description": "Only in an owner-private conversation when the owner asks: update Vigil's bounded schedule overrides — briefing_times (0-8 HH:MM; [] pauses daily briefings), quiet_hours_start/quiet_hours_end (HH:MM), dream_at (HH:MM or 'off'), or pause/resume/retune an existing monitor (interval_minutes 5-1440 or daily_at HH:MM). Set reset=true to restore vigil.toml defaults. Cannot add monitors, change credentials/sources, or raise max_interrupts_per_day.",
         "inputSchema": {
             "type": "object",
             "properties": {
