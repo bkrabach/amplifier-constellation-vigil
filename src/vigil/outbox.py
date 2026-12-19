@@ -112,23 +112,16 @@ class Outbox:
     def quiet_end(self, stamp: float) -> float:
         """First real UTC timestamp at or after `stamp` that is outside quiet hours.
 
-        Scans forward in UTC seconds so DST spring-forward gaps and fall-back folds
-        resolve to the exact first non-quiet instant rather than overshooting by a day.
+        Scans forward minute-by-minute in UTC so DST spring-forward gaps and fall-back
+        folds (including narrow non-quiet windows) resolve to the exact first non-quiet instant.
         """
         if not self.quiet(stamp):
             return stamp
-        # Coarse 15-minute hop, then 1-minute refinement (at most ~112 checks for <24h quiet).
         t = math.floor(stamp / 60.0) * 60.0 + 60.0
         limit = stamp + 25 * 3600
         while t <= limit and self.quiet(t):
-            t += 900.0
-        if self.quiet(t):
-            return stamp + 86400.0
-        lo = max(stamp, t - 900.0)
-        probe = math.floor(lo / 60.0) * 60.0 + 60.0
-        while probe < t and self.quiet(probe):
-            probe += 60.0
-        return probe
+            t += 60.0
+        return t if not self.quiet(t) else stamp + 86400.0
 
     def _next_day_start(self, stamp: float) -> float:
         """Next local midnight (or first non-quiet instant after it) for cap-deferred non-briefing items."""
@@ -223,7 +216,7 @@ class Outbox:
         # Self-heal deferred briefings if `briefing_times` was edited directly in vigil.toml.
         if not self.times:
             self.store.run(
-                "UPDATE outbox SET available_at=? WHERE state='deferred' AND kind='briefing' AND available_at<?",
+                "UPDATE outbox SET available_at=? WHERE state='deferred' AND kind='briefing' AND is_digest=0 AND available_at<?",
                 (BRIEFING_PAUSED_AT, BRIEFING_PAUSED_AT),
             )
         else:
@@ -235,9 +228,11 @@ class Outbox:
                 )
         if self.quiet(stamp):
             # Recheck at the delivery boundary, including items staged before laptop sleep.
-            self.store.run("UPDATE outbox SET state='deferred',available_at=? WHERE state='pending' AND kind='briefing' AND exception=0",
+            # Digest rows (is_digest=1) may carry released interrupts/decisions, so treat them
+            # as non-briefing rather than parking them at BRIEFING_PAUSED_AT while paused.
+            self.store.run("UPDATE outbox SET state='deferred',available_at=? WHERE state='pending' AND kind='briefing' AND is_digest=0 AND exception=0",
                            (self.deferred_at(stamp, kind="briefing"),))
-            self.store.run("UPDATE outbox SET state='deferred',available_at=? WHERE state='pending' AND kind NOT IN ('fyi','briefing') AND exception=0",
+            self.store.run("UPDATE outbox SET state='deferred',available_at=? WHERE state='pending' AND (kind NOT IN ('fyi','briefing') OR is_digest=1) AND exception=0",
                            (self.deferred_at(stamp, kind="interrupt"),))
             return
         self.store.run("BEGIN IMMEDIATE")
@@ -272,9 +267,9 @@ class Outbox:
                 for row in rows:
                     self.store.run("UPDATE outbox SET state='digested',digest_id=? WHERE id=?", (ident, row["id"]))
                 # A large backlog produces at most one bounded digest per scheduled time.
-                self.store.run("UPDATE outbox SET available_at=? WHERE state='deferred' AND kind='briefing' AND available_at<=?",
+                self.store.run("UPDATE outbox SET available_at=? WHERE state='deferred' AND kind='briefing' AND is_digest=0 AND available_at<=?",
                                (self.deferred_at(stamp, kind="briefing"), stamp))
-                self.store.run("UPDATE outbox SET available_at=? WHERE state='deferred' AND kind!='briefing' AND available_at<=?",
+                self.store.run("UPDATE outbox SET available_at=? WHERE state='deferred' AND (kind!='briefing' OR is_digest=1) AND available_at<=?",
                                (self.deferred_at(stamp, kind="interrupt"), stamp))
             self.store.run("COMMIT")
         except BaseException:

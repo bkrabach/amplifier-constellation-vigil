@@ -99,11 +99,11 @@ def _realign_deferred_outbox(config: Config, store: Store, stamp: float) -> None
     outbox = Outbox(config, store)
     store.run("BEGIN IMMEDIATE")
     try:
-        rows = store.q("SELECT id, kind, dedup FROM outbox WHERE state='deferred' ORDER BY id DESC")
+        rows = store.q("SELECT id, kind, is_digest, dedup FROM outbox WHERE state='deferred' ORDER BY id DESC")
         seen_keys: set[str] = set()
         for row in rows:
             ident = row["id"]
-            kind = str(row["kind"] or "briefing")
+            kind = "interrupt" if row["is_digest"] else str(row["kind"] or "briefing")
             dedup = row["dedup"]
             new_avail = outbox.deferred_at(stamp, kind=kind)
             new_window = int(new_avail)

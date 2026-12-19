@@ -48,12 +48,20 @@ def test_empty_briefing_times_allowed_in_config_and_schedule_summary(tmp_path: P
     assert outbox.ready_unwoken(stamp=stamp + 86400) == []
 
     # Interrupts raised during quiet hours while briefings are off release at quiet_end (not 2100)
+    # and if left unacknowledged into the next quiet window, re-offer at the following quiet_end.
     quiet_stamp = dt.datetime(2026, 12, 18, 22, 0, tzinfo=dt.UTC).timestamp()
     outbox.emit("interrupt", "Prod alert", "Check service", stamp=quiet_stamp)
     expected_wake = dt.datetime(2026, 12, 19, 8, 0, tzinfo=dt.UTC).timestamp()
     assert outbox.next_wake_wait(stamp=quiet_stamp) == expected_wake - quiet_stamp
     ready = outbox.ready_unwoken(stamp=expected_wake)
     assert len(ready) == 1
+
+    # Unacknowledged interrupt digest carried into next quiet window re-offers next morning (not 2100)
+    next_quiet = dt.datetime(2026, 12, 19, 21, 0, tzinfo=dt.UTC).timestamp()
+    next_morning = dt.datetime(2026, 12, 20, 8, 0, tzinfo=dt.UTC).timestamp()
+    outbox.flush(next_quiet)
+    assert outbox.next_wake_wait(stamp=next_quiet) == next_morning - next_quiet
+    assert len(outbox.ready_unwoken(stamp=next_morning)) == 1
 
     # Brief summary renders "briefings off" instead of trailing whitespace
     summary_line = schedule.brief_line(d.config, d.store, stamp=stamp)
@@ -135,3 +143,17 @@ def test_direct_vigil_toml_pause_resume_self_heals_and_dst_quiet_end(tmp_path: P
     expected_after_gap = dt.datetime(2026, 3, 8, 3, 0, tzinfo=la).timestamp()
     assert Outbox(d_dst.config, d_dst.store).quiet_end(before_gap) == expected_after_gap
     d_dst.store.close()
+
+    # 3. DST fall-back fold in America/Los_Angeles (2026-11-01, quiet 22:00-01:55 -> first 01:55 PDT)
+    fall_dir = tmp_path / "dst_fall"
+    d_fall = _make_daemon(
+        fall_dir,
+        briefing_times=[],
+        timezone="America/Los_Angeles",
+        quiet_start="22:00",
+        quiet_end="01:55",
+    )
+    start_fold = dt.datetime(2026, 11, 1, 1, 0, tzinfo=la, fold=0).timestamp()
+    expected_first_end = dt.datetime(2026, 11, 1, 1, 55, tzinfo=la, fold=0).timestamp()
+    assert Outbox(d_fall.config, d_fall.store).quiet_end(start_fold) == expected_first_end
+    d_fall.store.close()
