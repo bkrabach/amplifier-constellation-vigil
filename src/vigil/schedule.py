@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 
 from .config import Config
 from .mcp import ToolError
-from .outbox import BRIEFING_PAUSED_AT, Outbox, clock, next_wall
+from .outbox import Outbox, clock, next_wall
 from .store import Store, now
 
 WAKE_REFUSED_PREFIX = "wake_refused:"
@@ -97,16 +97,16 @@ def _next_monitor_run(item: dict[str, Any], config: Config, stamp: float) -> flo
 def _realign_deferred_outbox(config: Config, store: Store, stamp: float) -> None:
     """Re-align deferred outbox items to the new digest window and preserve monitor coalescing keys."""
     outbox = Outbox(config, store)
-    next_at = outbox.next_digest(stamp)
-    new_avail = BRIEFING_PAUSED_AT if next_at is None else next_at
-    new_window = int(new_avail)
     store.run("BEGIN IMMEDIATE")
     try:
-        rows = store.q("SELECT id, dedup FROM outbox WHERE state='deferred' ORDER BY id DESC")
+        rows = store.q("SELECT id, kind, dedup FROM outbox WHERE state='deferred' ORDER BY id DESC")
         seen_keys: set[str] = set()
         for row in rows:
             ident = row["id"]
+            kind = str(row["kind"] or "briefing")
             dedup = row["dedup"]
+            new_avail = outbox.deferred_at(stamp, kind=kind)
+            new_window = int(new_avail)
             if isinstance(dedup, str) and dedup.startswith("monitor:") and ":window:" in dedup:
                 prefix = dedup.rsplit(":window:", 1)[0]
                 target_dedup = f"{prefix}:window:{new_window}"

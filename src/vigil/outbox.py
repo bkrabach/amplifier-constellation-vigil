@@ -110,10 +110,32 @@ class Outbox:
             value >= self.start or value < self.end) if self.start != self.end else False
 
     def quiet_end(self, stamp: float) -> float:
-        """Next timestamp when quiet hours end (or `stamp` if not currently quiet)."""
+        """First real UTC timestamp at or after `stamp` that is outside quiet hours.
+
+        Scans forward in UTC seconds so DST spring-forward gaps and fall-back folds
+        resolve to the exact first non-quiet instant rather than overshooting by a day.
+        """
         if not self.quiet(stamp):
             return stamp
-        return next_wall(stamp, [f"{self.end[0]:02d}:{self.end[1]:02d}"], self.zone)
+        # Coarse 15-minute hop, then 1-minute refinement (at most ~112 checks for <24h quiet).
+        t = math.floor(stamp / 60.0) * 60.0 + 60.0
+        limit = stamp + 25 * 3600
+        while t <= limit and self.quiet(t):
+            t += 900.0
+        if self.quiet(t):
+            return stamp + 86400.0
+        lo = max(stamp, t - 900.0)
+        probe = math.floor(lo / 60.0) * 60.0 + 60.0
+        while probe < t and self.quiet(probe):
+            probe += 60.0
+        return probe
+
+    def _next_day_start(self, stamp: float) -> float:
+        """Next local midnight (or first non-quiet instant after it) for cap-deferred non-briefing items."""
+        local = dt.datetime.fromtimestamp(stamp, self.zone)
+        tomorrow = (local + dt.timedelta(days=1)).date()
+        midnight = dt.datetime(tomorrow.year, tomorrow.month, tomorrow.day, 0, 0, tzinfo=self.zone).timestamp()
+        return self.quiet_end(midnight)
 
     def next_digest(self, stamp: float) -> float | None:
         if not self.times:
@@ -124,9 +146,15 @@ class Outbox:
                 return stamp
         raise ValueError("All briefing_times fall in quiet hours.")
 
-    def _deferred_at(self, stamp: float) -> float:
+    def deferred_at(self, stamp: float, *, kind: str = "briefing") -> float:
         target = self.next_digest(stamp)
-        return BRIEFING_PAUSED_AT if target is None else target
+        if target is not None:
+            return target
+        if kind == "briefing":
+            return BRIEFING_PAUSED_AT
+        # Interrupts/decisions deferred by quiet hours or daily cap must not be parked until 2100
+        # just because daily briefings are paused: release at quiet-hours end (or next day if over cap).
+        return self.quiet_end(stamp) if self.quiet(stamp) else self._next_day_start(stamp)
 
     def emit(self, kind: str, title: str, body: str, *, options: list[str] | None = None,
              dedup: str | None = None, stamp: float | None = None,
@@ -161,7 +189,7 @@ class Outbox:
             interrupting = kind in ("interrupt", "decision")
             defer = not exception and (self.quiet(stamp) or (interrupting and spent >= self.cap))
             state = "deferred" if kind == "briefing" or (kind != "fyi" and defer) else "pending"
-            available = self._deferred_at(stamp) if state == "deferred" else stamp
+            available = self.deferred_at(stamp, kind=kind) if state == "deferred" else stamp
             if state == "deferred" and coalesce_key:
                 # Replace the latest deferred snapshot for the same monitor/digest window
                 # rather than stacking duplicate raw blobs overnight.
@@ -192,10 +220,25 @@ class Outbox:
 
     def flush(self, stamp: float | None = None) -> None:
         stamp = now() if stamp is None else stamp
+        # Self-heal deferred briefings if `briefing_times` was edited directly in vigil.toml.
+        if not self.times:
+            self.store.run(
+                "UPDATE outbox SET available_at=? WHERE state='deferred' AND kind='briefing' AND available_at<?",
+                (BRIEFING_PAUSED_AT, BRIEFING_PAUSED_AT),
+            )
+        else:
+            next_at = self.next_digest(stamp)
+            if next_at is not None:
+                self.store.run(
+                    "UPDATE outbox SET available_at=? WHERE state='deferred' AND available_at>=?",
+                    (next_at, BRIEFING_PAUSED_AT),
+                )
         if self.quiet(stamp):
             # Recheck at the delivery boundary, including items staged before laptop sleep.
-            self.store.run("UPDATE outbox SET state='deferred',available_at=? WHERE state='pending' AND kind!='fyi' AND exception=0",
-                           (self._deferred_at(stamp),))
+            self.store.run("UPDATE outbox SET state='deferred',available_at=? WHERE state='pending' AND kind='briefing' AND exception=0",
+                           (self.deferred_at(stamp, kind="briefing"),))
+            self.store.run("UPDATE outbox SET state='deferred',available_at=? WHERE state='pending' AND kind NOT IN ('fyi','briefing') AND exception=0",
+                           (self.deferred_at(stamp, kind="interrupt"),))
             return
         self.store.run("BEGIN IMMEDIATE")
         try:
@@ -206,7 +249,7 @@ class Outbox:
             for row in self.store.q("SELECT id FROM outbox WHERE state='pending' AND counts_interrupt=1 AND exception=0 "
                                     "AND interrupt_day!=? AND available_at<=? ORDER BY id", (day, stamp)):
                 if spent >= self.cap:
-                    self.store.run("UPDATE outbox SET state='deferred',available_at=? WHERE id=?", (self._deferred_at(stamp), row["id"]))
+                    self.store.run("UPDATE outbox SET state='deferred',available_at=? WHERE id=?", (self.deferred_at(stamp, kind="interrupt"), row["id"]))
                 else:
                     self.store.run("UPDATE outbox SET interrupt_day=? WHERE id=?", (day, row["id"]))
                     spent += 1
@@ -229,8 +272,10 @@ class Outbox:
                 for row in rows:
                     self.store.run("UPDATE outbox SET state='digested',digest_id=? WHERE id=?", (ident, row["id"]))
                 # A large backlog produces at most one bounded digest per scheduled time.
-                self.store.run("UPDATE outbox SET available_at=? WHERE state='deferred' AND available_at<=?",
-                               (self._deferred_at(stamp), stamp))
+                self.store.run("UPDATE outbox SET available_at=? WHERE state='deferred' AND kind='briefing' AND available_at<=?",
+                               (self.deferred_at(stamp, kind="briefing"), stamp))
+                self.store.run("UPDATE outbox SET available_at=? WHERE state='deferred' AND kind!='briefing' AND available_at<=?",
+                               (self.deferred_at(stamp, kind="interrupt"), stamp))
             self.store.run("COMMIT")
         except BaseException:
             self.store.run("ROLLBACK")
@@ -326,7 +371,7 @@ class Outbox:
                 continue
             avail = float(item["available_at"])
             if avail >= BRIEFING_PAUSED_AT:
-                continue  # briefings are paused; do not schedule a proactive wake for deferred items
+                break  # rows are ordered by available_at; remaining deferred rows are paused
             # If a deferred item became stale before quiet hours started (e.g. laptop sleep),
             # do not return 0 during quiet hours; wait until the next eligible digest window.
             if in_quiet and avail <= at:
