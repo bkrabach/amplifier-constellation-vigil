@@ -7,7 +7,10 @@ standard-library only so the ACP shim can import it cheaply.
 
 from __future__ import annotations
 
+import copy
+import json
 import os
+import re
 import sys
 import tomllib
 from dataclasses import dataclass, field
@@ -242,3 +245,231 @@ def socket_path_problem(home: Path) -> str | None:
     if size > SOCKET_PATH_LIMIT:
         return f"{path} is {size} bytes long; a Unix socket path can be at most {SOCKET_PATH_LIMIT}. Use a home with a shorter path."
     return None
+
+
+def _format_toml_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, (int, float)):
+        return str(value)
+    raise ValueError(f"Unsupported TOML value in [owner].identities: {value!r}")
+
+
+def _format_identities_toml(identities: list[dict[str, Any]]) -> str:
+    items = []
+    for item in identities:
+        ordered_keys = ["surface", "handle"] + [k for k in item if k not in ("surface", "handle")]
+        pairs = ", ".join(f"{k} = {_format_toml_value(item[k])}" for k in ordered_keys)
+        items.append(f"{{ {pairs} }}")
+    return f"identities = [{', '.join(items)}]"
+
+
+def _scan_toml_array_end(lines: list[str], start_idx: int, owner_end: int) -> int:
+    """Return the inclusive end line index of a TOML array starting at start_idx, or raise ValueError."""
+    bracket_depth = 0
+    found_open = False
+    str_delim: str | None = None  # '"', "'", '"""', or "'''"
+    escaped = False
+    for idx in range(start_idx, owner_end):
+        line = lines[idx]
+        i = 0
+        n = len(line)
+        while i < n:
+            ch = line[i]
+            if str_delim is not None:
+                if str_delim in ('"', '"""'):
+                    if escaped:
+                        escaped = False
+                        i += 1
+                        continue
+                    if ch == "\\":
+                        escaped = True
+                        i += 1
+                        continue
+                if line.startswith(str_delim, i):
+                    i += len(str_delim)
+                    str_delim = None
+                    continue
+                i += 1
+                continue
+            if ch == "#":
+                break
+            if line.startswith('"""', i):
+                str_delim = '"""'
+                i += 3
+                continue
+            if line.startswith("'''", i):
+                str_delim = "'''"
+                i += 3
+                continue
+            if ch in ('"', "'"):
+                str_delim = ch
+                i += 1
+                continue
+            if ch == "[":
+                bracket_depth += 1
+                found_open = True
+            elif ch == "]":
+                bracket_depth -= 1
+            i += 1
+        if found_open and bracket_depth <= 0 and str_delim is None:
+            return idx
+    raise ValueError("Could not locate the end of `[owner].identities` array in vigil.toml.")
+
+
+def _advance_toml_string_state(line: str, str_delim: str | None) -> str | None:
+    """Track triple-quoted multiline TOML string state across lines."""
+    i = 0
+    n = len(line)
+    escaped = False
+    while i < n:
+        ch = line[i]
+        if str_delim is not None:
+            if str_delim in ('"', '"""'):
+                if escaped:
+                    escaped = False
+                    i += 1
+                    continue
+                if ch == "\\":
+                    escaped = True
+                    i += 1
+                    continue
+            if line.startswith(str_delim, i):
+                i += len(str_delim)
+                str_delim = None
+                continue
+            i += 1
+            continue
+        if ch == "#":
+            break
+        if line.startswith('"""', i):
+            str_delim = '"""'
+            i += 3
+            continue
+        if line.startswith("'''", i):
+            str_delim = "'''"
+            i += 3
+            continue
+        if ch in ('"', "'"):
+            str_delim = ch
+            i += 1
+            continue
+        i += 1
+    if str_delim in ('"', "'"):
+        return None
+    return str_delim
+
+
+def _replace_owner_identities_in_toml(text: str, replacement: str) -> str:
+    """Replace or insert `identities = [...]` inside the `[owner]` section of vigil.toml."""
+    lines = text.splitlines(keepends=True)
+    header_re = re.compile(r"^\s*\[\[?([^\[\]]+)\]\]?\s*(?:#.*)?$")
+    owner_start: int | None = None
+    owner_end = len(lines)
+    str_delim: str | None = None
+    for idx, line in enumerate(lines):
+        if str_delim is None:
+            m = header_re.match(line)
+            if m:
+                section = m.group(1).strip().strip('"').strip("'")
+                if owner_start is None:
+                    if section == "owner" and not line.lstrip().startswith("[["):
+                        owner_start = idx
+                else:
+                    owner_end = idx
+                    break
+        str_delim = _advance_toml_string_state(line, str_delim)
+    if owner_start is None:
+        sep = "\n\n" if text.strip() else ""
+        return text.rstrip() + f"{sep}[owner]\n{replacement}\n"
+
+    ident_re = re.compile(r"^\s*identities\s*=")
+    str_delim = None
+    for idx in range(owner_start + 1, owner_end):
+        if str_delim is None and ident_re.match(lines[idx]):
+            end_idx = _scan_toml_array_end(lines, idx, owner_end)
+            new_lines = lines[:idx] + [replacement + "\n"] + lines[end_idx + 1 :]
+            return "".join(new_lines)
+        str_delim = _advance_toml_string_state(lines[idx], str_delim)
+
+    insert_at = owner_end
+    while insert_at > owner_start + 1 and not lines[insert_at - 1].strip():
+        insert_at -= 1
+    prefix = list(lines[:insert_at])
+    if prefix and not prefix[-1].endswith("\n"):
+        prefix[-1] = prefix[-1] + "\n"
+    new_lines = prefix + [replacement + "\n"] + lines[insert_at:]
+    return "".join(new_lines)
+
+
+def update_owner_identities(
+    home: str | os.PathLike[str],
+    *,
+    add: tuple[str, str] | None = None,
+    remove: tuple[str, str] | None = None,
+) -> tuple[bool, list[dict[str, Any]]]:
+    """Safely add or remove an `{ surface, handle }` entry under `[owner] identities` in vigil.toml."""
+    if (add is None) == (remove is None):
+        raise ValueError("Specify exactly one of add or remove.")
+    target_home = Path(home).expanduser().resolve()
+    cfg_path = target_home / CONFIG_FILE
+    original = cfg_path.read_text(encoding="utf-8")
+    try:
+        parsed = tomllib.loads(original)
+    except tomllib.TOMLDecodeError as exc:
+        raise ValueError(f"Could not parse {cfg_path}: {exc}") from exc
+    owner_tbl = parsed.get("owner") or {}
+    if not isinstance(owner_tbl, dict):
+        raise ValueError(f"[owner] in {cfg_path} is not a table.")
+    raw_identities = owner_tbl.get("identities")
+    if raw_identities is None:
+        identities: list[dict[str, Any]] = []
+    elif isinstance(raw_identities, list):
+        identities = []
+        for entry in raw_identities:
+            if (
+                not isinstance(entry, dict)
+                or not isinstance(entry.get("surface"), str)
+                or not isinstance(entry.get("handle"), str)
+                or not entry["surface"].strip()
+                or not entry["handle"].strip()
+            ):
+                raise ValueError(
+                    f'Invalid [owner].identities entry in {cfg_path}: expected {{ surface = "...", handle = "..." }}, got {entry!r}'
+                )
+            identities.append(dict(entry))
+    else:
+        raise ValueError(f"[owner].identities in {cfg_path} must be a list of tables.")
+
+    changed = False
+    if add is not None:
+        surface, handle = add[0].strip(), add[1].strip()
+        if not surface or not handle:
+            raise ValueError("Both --surface and --handle must be non-empty.")
+        if not any(i["surface"] == surface and i["handle"] == handle for i in identities):
+            identities.append({"surface": surface, "handle": handle})
+            changed = True
+    elif remove is not None:
+        surface, handle = remove[0].strip(), remove[1].strip()
+        if not surface or not handle:
+            raise ValueError("Both --surface and --handle must be non-empty.")
+        before_len = len(identities)
+        identities = [i for i in identities if not (i["surface"] == surface and i["handle"] == handle)]
+        changed = len(identities) != before_len
+
+    if not changed:
+        return False, identities
+
+    updated = _replace_owner_identities_in_toml(original, _format_identities_toml(identities))
+    try:
+        reloaded = tomllib.loads(updated)
+    except tomllib.TOMLDecodeError as exc:
+        raise ValueError(f"Refused writing {cfg_path}: updated TOML was invalid ({exc}).") from exc
+    expected_doc = copy.deepcopy(parsed)
+    expected_doc.setdefault("owner", {})["identities"] = identities
+    if reloaded != expected_doc:
+        raise ValueError(f"Refused writing {cfg_path}: updated TOML changed unexpected sections or keys.")
+    write_private_text(cfg_path, updated, mode=0o600)
+    return True, identities

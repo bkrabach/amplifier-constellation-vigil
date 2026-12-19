@@ -345,9 +345,60 @@ def cmd_status(args: argparse.Namespace) -> None:
 
 
 def cmd_people(args: argparse.Namespace) -> None:
-    from .config import Config
+    from .config import Config, update_owner_identities
     from .memory import Memory
     from .store import Store
+
+    if args.action in ("owner-add", "owner-remove"):
+        if not args.surface or not args.handle:
+            sys.exit(f"vigil people {args.action} requires both --surface and --handle.")
+        surface, handle = args.surface.strip(), args.handle.strip()
+        config = Config.load(args.home)
+        store = Store(config.db_path)
+        if args.action == "owner-add":
+            existing_row = store.one(
+                "SELECT is_agent FROM identities WHERE surface=? AND handle=?",
+                (surface, handle),
+            )
+            if existing_row and existing_row["is_agent"]:
+                sys.exit(f"Refused linking {surface}:{handle} as owner: identity is flagged as an agent.")
+        else:
+            owner_os_user = (config.owner or {}).get("os_user")
+            if owner_os_user and surface in ("os", "conversations") and handle == owner_os_user:
+                sys.exit(
+                    f"Cannot remove built-in owner identity {surface}:{handle} derived from [owner].os_user; "
+                    "edit [owner].os_user in vigil.toml instead."
+                )
+        try:
+            changed, _ = update_owner_identities(
+                args.home,
+                add=(surface, handle) if args.action == "owner-add" else None,
+                remove=(surface, handle) if args.action == "owner-remove" else None,
+            )
+        except ValueError as error:
+            sys.exit(str(error))
+        if args.action == "owner-add":
+            # Memory.__init__ runs seed_owner() against the freshly updated vigil.toml.
+            Memory(store, Config.load(args.home))
+            if changed:
+                print(f"Added owner identity {surface}:{handle} (restart Vigil if running).")
+            else:
+                print(f"Owner identity {surface}:{handle} is already configured.")
+        else:
+            owner_row = store.one("SELECT id FROM people WHERE is_owner=1")
+            db_revoked = False
+            if owner_row is not None:
+                cur = store.db.execute(
+                    "DELETE FROM identities WHERE surface=? AND handle=? AND person=?",
+                    (surface, handle, owner_row["id"]),
+                )
+                store.db.commit()
+                db_revoked = cur.rowcount > 0
+            if changed or db_revoked:
+                print(f"Removed owner identity {surface}:{handle} (restart Vigil if running).")
+            else:
+                print(f"Owner identity {surface}:{handle} was not listed.")
+        return
 
     config = Config.load(args.home)
     store = Store(config.db_path)
@@ -521,7 +572,7 @@ def main() -> None:
     p.set_defaults(func=lambda a: print(json.dumps(_control(a, "/control/dream", "POST"))))
 
     p = sub.add_parser("people", help="who the agent knows, and identity links")
-    p.add_argument("action", nargs="?", default="list", choices=["list", "link", "confirm"])
+    p.add_argument("action", nargs="?", default="list", choices=["list", "link", "confirm", "owner-add", "owner-remove"])
     p.add_argument("--person")
     p.add_argument("--surface")
     p.add_argument("--handle")
