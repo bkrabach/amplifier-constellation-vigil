@@ -976,8 +976,12 @@ class Mind:
                     try:
                         if in_quiet and check_at <= at:
                             target_at = outbox.next_digest(at)
+                            if target_at is None:
+                                target_at = outbox.quiet_end(at)
                         elif outbox.quiet(check_at):
                             target_at = outbox.next_digest(check_at)
+                            if target_at is None:
+                                target_at = outbox.quiet_end(check_at)
                         else:
                             target_at = check_at
                     except (ValueError, OSError, OverflowError):

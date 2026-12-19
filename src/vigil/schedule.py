@@ -97,15 +97,16 @@ def _next_monitor_run(item: dict[str, Any], config: Config, stamp: float) -> flo
 def _realign_deferred_outbox(config: Config, store: Store, stamp: float) -> None:
     """Re-align deferred outbox items to the new digest window and preserve monitor coalescing keys."""
     outbox = Outbox(config, store)
-    new_avail = outbox.next_digest(stamp)
-    new_window = int(new_avail)
     store.run("BEGIN IMMEDIATE")
     try:
-        rows = store.q("SELECT id, dedup FROM outbox WHERE state='deferred' ORDER BY id DESC")
+        rows = store.q("SELECT id, kind, is_digest, dedup FROM outbox WHERE state='deferred' ORDER BY id DESC")
         seen_keys: set[str] = set()
         for row in rows:
             ident = row["id"]
+            kind = "interrupt" if row["is_digest"] else str(row["kind"] or "briefing")
             dedup = row["dedup"]
+            new_avail = outbox.deferred_at(stamp, kind=kind)
+            new_window = int(new_avail)
             if isinstance(dedup, str) and dedup.startswith("monitor:") and ":window:" in dedup:
                 prefix = dedup.rsplit(":window:", 1)[0]
                 target_dedup = f"{prefix}:window:{new_window}"
@@ -147,8 +148,8 @@ def _validate_attention_update(config: Config, store: Store, args: dict[str, Any
             changed = True
     if "briefing_times" in args:
         times = args["briefing_times"]
-        if not isinstance(times, list) or not 1 <= len(times) <= 8:
-            raise ToolError("briefing_times must be a list of 1 to 8 HH:MM strings.")
+        if not isinstance(times, list) or not 0 <= len(times) <= 8:
+            raise ToolError("briefing_times must be a list of 0 to 8 HH:MM strings.")
         normalized_times: list[str] = []
         for entry in times:
             if not isinstance(entry, str):
@@ -465,7 +466,7 @@ def brief_line(config: Config, store: Store, *, stamp: float | None = None) -> s
         parts.append(f"{len(labels)} monitor{'s' if len(labels) != 1 else ''} ({shown})")
     try:
         attn = Outbox(config, store).schedule_summary(stamp=stamp)
-        parts.append("briefings " + ", ".join(attn["briefing_times"]))
+        parts.append("briefings " + (", ".join(attn["briefing_times"]) if attn["briefing_times"] else "off"))
         parts.append(f"quiet {attn['quiet_hours_start']}–{attn['quiet_hours_end']}")
     except Exception:
         pass
