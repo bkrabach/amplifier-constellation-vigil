@@ -641,7 +641,7 @@ class Mind:
             else:
                 scene.wake = None
                 scene.reminder = False
-                scene.mode = "turn"
+                scene.mode = "direct"
         self.memory.settle(scene)
         self._label(scene)
         self.memory.overhear(scene)
@@ -651,11 +651,10 @@ class Mind:
         event = self.store.event_begin("prompt", sid, scene.place, {"surface": scene.surface, "mode": scene.mode, "audience": scene.audience})
         try:
             wake_place = self._wake_place(sid, scene)
-            if scene.wake or scene.reminder:
+            if scene.wake or (scene.reminder and scene.surface != "direct"):
                 # The connector's one reminder for this conversation has just been used. A
-                # game's ordinary continuation turn is not that: on a live agent, taking it
-                # for one set the reminder again after every such turn, and dropped the note
-                # of a reminder that was still pending.
+                # game's ordinary continuation turn is not that, and an agent-scheduled
+                # Amplifier requested return does not consume Vigil's independent wake slot.
                 self.store.meta_set(f"wake:{wake_place}", "0")
                 self.store.meta_set(f"wake-own:{wake_place}", "0")
             owner_outbox_due, owner_commitments_due = self._owner_wake_due(scene)
@@ -732,7 +731,7 @@ class Mind:
                 # A wake-up that keeps failing to deliver comes back more and more slowly.
                 had_due = bool(surfaced) or had_owner_due
                 delivered_all = (not surfaced or settled) and (not had_owner_due or settled_owner)
-                self.wake_misses[scene.place] = 0 if (not had_due or delivered_all) else self.wake_misses.get(scene.place, 0) + 1
+                self.wake_misses[wake_place] = 0 if (not had_due or delivered_all) else self.wake_misses.get(wake_place, 0) + 1
             if scene.heard or said:
                 self.memory.journal_add(scene, said, ", ".join(turn.tools[:8]), stop)
             row = self.store.session(sid)
@@ -1243,7 +1242,7 @@ class Mind:
             # This turn was itself a wake-up and left something undelivered: a chat line
             # the connector refused, a turn cut short. Come back, but not at once, and
             # more slowly each time it happens again.
-            after = max(after, min(3600, 300 * 2 ** max(0, self.wake_misses.get(scene.place, 1) - 1)))
+            after = max(after, min(3600, 300 * 2 ** max(0, self.wake_misses.get(wake_place, 1) - 1)))
         if tool == "requested_return_schedule":
             after = max(10, after)
         # One wake-up per place is enough. Every turn ends here, and without this each
@@ -1456,7 +1455,7 @@ class Mind:
             # id asked before, that says nothing about the earlier request, which stands.
             answer = "refused" if not repeat and http and http.group(0) in ("HTTP 401", "HTTP 403", "HTTP 404") else "unknown"
             reason = f"the connector answered {http.group(0)}" if http else f"the connector could not be reached ({type(error).__name__})"
-            if await self._wake_tool_gone(scene, server, tool):
+            if await self._wake_tool_gone(scene.session, scene, server, tool):
                 return False
             if http and http.group(0) in ("HTTP 401", "HTTP 403"):
                 # The connector's credential changed. The descriptor this session was given

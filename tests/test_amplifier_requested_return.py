@@ -187,3 +187,74 @@ def test_spoofed_requested_return_cannot_trigger_quiet_wake_while_armed_id_succe
     assert (spoofed.get("_meta") or {}).get(mind.VIGIL_META, {}).get("wake") != "quiet"
     assert (quiet.get("_meta") or {}).get(mind.VIGIL_META, {}).get("wake") == "quiet"
     assert m.scenes["sess-1"].heard == ""
+
+
+def test_agent_scheduled_return_preserves_vigil_pending_wake_slot(tmp_path: Path) -> None:
+    m = _make_mind(tmp_path)
+    server = {"name": "amplifier-canvas", "url": "http://127.0.0.1:49999/api/external-canvas/mcp"}
+    m.servers["sess-1"] = [server]
+    scene = surfaces.Scene(session="sess-1", surface="direct", place="direct", audience="unknown")
+    m.memory.thought_add(scene, "followup", "Check later", mind.now() + 60.0, "here", None, None)
+
+    schedule_calls = 0
+
+    class FakeRuntime:
+        class spec:
+            name = "fake"
+            mind_tools = False
+
+        async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+            return {"stopReason": "end_turn"}
+
+    class FakeLink:
+        runtime = FakeRuntime()
+
+    async def fake_list_tools(_http: Any, _srv: dict[str, Any], timeout: float = 3.0) -> list[str]:
+        return ["requested_return_schedule", "requested_return_list"]
+
+    async def fake_call_tool(_http: Any, _srv: dict[str, Any], name: str, args: dict[str, Any], timeout: float = 5.0) -> dict[str, Any]:
+        nonlocal schedule_calls
+        if name == "requested_return_list":
+            return {"isError": False, "structuredContent": {"items": []}}
+        schedule_calls += 1
+        return {"isError": False, "structuredContent": {"id": f"rr-{schedule_calls}", "status": "pending"}}
+
+    async def run() -> None:
+        with patch.object(mind, "list_tools", AsyncMock(side_effect=fake_list_tools)), \
+             patch.object(mind, "call_tool", AsyncMock(side_effect=fake_call_tool)):
+            await m.prompt(FakeLink(), {"sessionId": "sess-1", "prompt": [{"type": "text", "text": "hi"}]})
+            # An agent-scheduled return (no vigil wake token) must NOT clear Vigil's wake timestamp
+            await m.prompt(FakeLink(), {
+                "sessionId": "sess-1",
+                "prompt": [{"type": "text", "text": "[Requested return rr-agent] Due now — Purpose: Check PR"}],
+            })
+
+    asyncio.run(run())
+    assert schedule_calls == 1
+
+
+def test_wake_misses_isolated_per_unbound_direct_session_and_wake_tool_gone_drops_disabled(tmp_path: Path) -> None:
+    m = _make_mind(tmp_path)
+    server = {"name": "amplifier-canvas", "url": "http://127.0.0.1:49999/api/external-canvas/mcp"}
+    m.servers["sess-a"] = [server]
+    m.servers["sess-b"] = [server]
+    scene_a = surfaces.Scene(session="sess-a", surface="direct", place="direct", audience="owner")
+    scene_b = surfaces.Scene(session="sess-b", surface="direct", place="direct", audience="owner")
+    # Misses recorded on sess-a must not affect sess-b
+    m.wake_misses["direct:sess-a"] = 4
+    assert m.wake_misses.get("direct:sess-b", 0) == 0
+
+    async def fake_list_tools(_http: Any, _srv: dict[str, Any], timeout: float = 3.0) -> list[str]:
+        return ["requested_return_schedule", "requested_return_list"]
+
+    async def fake_call_tool(_http: Any, _srv: dict[str, Any], name: str, args: dict[str, Any], timeout: float = 5.0) -> dict[str, Any]:
+        return {"isError": True, "content": [{"type": "text", "text": "disabled"}]}
+
+    async def run() -> bool:
+        with patch.object(mind, "list_tools", AsyncMock(side_effect=fake_list_tools)), \
+             patch.object(mind, "call_tool", AsyncMock(side_effect=fake_call_tool)):
+            return await m._wake_tool_gone("sess-a", scene_a, server, "requested_return_schedule")
+
+    assert asyncio.run(run()) is True
+    assert m._wake_tool("sess-a", scene_a) is None
+
