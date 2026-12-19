@@ -216,7 +216,11 @@ SPEECH_TOOLS = {"minecraft": ("minecraft", frozenset({"chat", "tell"}))}
 #: connector's tool server starts with, the tool, and whether the tool is newer than
 #: some versions of the connector. A newer one is looked for before it is relied on,
 #: and may be called outside a turn in that conversation.
-WAKE_TOOLS = {"slack": ("slack", "slack_follow_up", True), "minecraft": ("minecraft", "follow_up", True)}
+WAKE_TOOLS = {
+    "slack": ("slack", "slack_follow_up", True),
+    "minecraft": ("minecraft", "follow_up", True),
+    "direct": ("amplifier", "requested_return_schedule", True),
+}
 #: A wake tool that keeps no time: asked, the connector sends the conversation one
 #: prompt at once, and Vigil keeps the time. It is used where a connector's tool
 #: server lists it. The game connector plans nothing since its PR 162, and this is
@@ -342,11 +346,14 @@ class Turn:
             self.tools.append(name)
         if ("slack_follow_up" in name or "slack follow up" in name.lower()
                 or self.speech_server == "minecraft" and raw.get("server") in (None, "minecraft") and re.fullmatch(r"(?:.*[.:]|.*__)?follow_up", name)):
-            # The connector keeps one reminder for the conversation, and the agent set it.
+            # Single-slot connector reminder: the agent set it, replacing any of ours.
+            # (Amplifier's requested_return_schedule allows up to 8 independent slots, so
+            # agent-scheduled returns do not replace Vigil's wake and must not suppress it.)
             self.own_follow_up = True
             asked = raw.get("arguments") if isinstance(raw.get("arguments"), dict) else raw
-            if isinstance(asked.get("after_seconds"), (int, float)) and not isinstance(asked.get("after_seconds"), bool):
-                self.own_follow_up_after = float(max(0, min(3600, asked["after_seconds"])))
+            raw_after = asked.get("after_seconds")
+            if isinstance(raw_after, (int, float)) and not isinstance(raw_after, bool):
+                self.own_follow_up_after = float(max(0, min(3600, raw_after)))
         call = str(update.get("toolCallId") or "")
         if call and name in self.speech_tools and raw.get("server") in (None, self.speech_server):
             args = raw.get("arguments") if isinstance(raw.get("arguments"), dict) else raw
@@ -626,6 +633,15 @@ class Mind:
         scene = surfaces.read(sid, blocks, meta)
         if scene.mode == "wake":
             self._wake_arrived(scene)
+        elif scene.surface == "direct" and scene.wake:
+            # Verify the [vigil:wake:<hex>] token against IDs Vigil actually armed for this
+            # conversation so typed user text can never spoof a quiet wake or settle thoughts.
+            if self._consume_armed_wake_id(self._wake_place(sid, scene), scene.wake):
+                scene.heard = ""
+            else:
+                scene.wake = None
+                scene.reminder = False
+                scene.mode = "direct"
         self.memory.settle(scene)
         self._label(scene)
         self.memory.overhear(scene)
@@ -634,13 +650,13 @@ class Mind:
         turn = self.turns[sid] = Turn(SPEECH_TOOLS.get(scene.surface))
         event = self.store.event_begin("prompt", sid, scene.place, {"surface": scene.surface, "mode": scene.mode, "audience": scene.audience})
         try:
-            if scene.wake or scene.reminder:
+            wake_place = self._wake_place(sid, scene)
+            if scene.wake or (scene.reminder and scene.surface != "direct"):
                 # The connector's one reminder for this conversation has just been used. A
-                # game's ordinary continuation turn is not that: on a live agent, taking it
-                # for one set the reminder again after every such turn, and dropped the note
-                # of a reminder that was still pending.
-                self.store.meta_set(f"wake:{scene.place}", "0")
-                self.store.meta_set(f"wake-own:{scene.place}", "0")
+                # game's ordinary continuation turn is not that, and an agent-scheduled
+                # Amplifier requested return does not consume Vigil's independent wake slot.
+                self.store.meta_set(f"wake:{wake_place}", "0")
+                self.store.meta_set(f"wake-own:{wake_place}", "0")
             owner_outbox_due, owner_commitments_due = self._owner_wake_due(scene)
             if (scene.mode in ("continuation", "wake") and scene.wake
                     and all(owner_work_seen(thought) for thought in self.memory.thoughts_due(scene))
@@ -715,7 +731,7 @@ class Mind:
                 # A wake-up that keeps failing to deliver comes back more and more slowly.
                 had_due = bool(surfaced) or had_owner_due
                 delivered_all = (not surfaced or settled) and (not had_owner_due or settled_owner)
-                self.wake_misses[scene.place] = 0 if (not had_due or delivered_all) else self.wake_misses.get(scene.place, 0) + 1
+                self.wake_misses[wake_place] = 0 if (not had_due or delivered_all) else self.wake_misses.get(wake_place, 0) + 1
             if scene.heard or said:
                 self.memory.journal_add(scene, said, ", ".join(turn.tools[:8]), stop)
             row = self.store.session(sid)
@@ -1010,9 +1026,45 @@ class Mind:
             and not (scene.actor and scene.actor.is_agent)
         )
 
-    def _wake_offer_key(self, server: dict[str, Any], scene: Scene) -> str:
+    def _wake_place(self, sid: str, scene: Scene) -> str:
+        """Key used for per-conversation wake state, probes, and saved servers.
+        Unbound direct sessions all share `scene.place == 'direct'`; scope their wake
+        state by session ID so distinct chats (or non-Amplifier direct clients) never
+        collide or inherit another chat's saved server."""
+        if scene.surface == "direct" and scene.place == "direct" and sid:
+            return f"direct:{sid}"
+        return scene.place
+
+    def _wake_offer_key(self, server: dict[str, Any], scene: Scene, sid: str = "") -> str:
         url = str(server.get("url") or "")
-        return f"{url}|{scene.place}" if scene.surface == "slack" and scene.place else url
+        wp = self._wake_place(sid, scene)
+        return f"{url}|{wp}" if scene.surface in ("slack", "direct") and wp else url
+
+    def _record_armed_wake_id(self, wake_place: str, wake_id: str) -> None:
+        key = f"wake-ids:{wake_place}"
+        try:
+            ids = json.loads(self.store.meta_get(key) or "[]")
+            if not isinstance(ids, list):
+                ids = []
+        except ValueError:
+            ids = []
+        ids = [str(x) for x in ids if isinstance(x, str) and x != wake_id]
+        ids.append(wake_id)
+        self.store.meta_set(key, json.dumps(ids[-16:]))
+
+    def _consume_armed_wake_id(self, wake_place: str, wake_id: str) -> bool:
+        key = f"wake-ids:{wake_place}"
+        try:
+            ids = json.loads(self.store.meta_get(key) or "[]")
+            if not isinstance(ids, list):
+                return False
+        except ValueError:
+            return False
+        if wake_id not in ids:
+            return False
+        remaining = [str(x) for x in ids if isinstance(x, str) and x != wake_id]
+        self.store.meta_set(key, json.dumps(remaining))
+        return True
 
     def _remember_wake(self, sid: str, scene: Scene, server: dict[str, Any], tool: str) -> None:
         """Keep a place's tool server for after a restart, when its tool may be called
@@ -1023,16 +1075,18 @@ class Mind:
             if scene.audience not in ("owner", "group"):
                 self._forget_wake(scene.place)
                 return
+        wake_place = self._wake_place(sid, scene)
         entry = {
             "session": sid,
             "surface": scene.surface,
+            "place": scene.place,
             "label": scene.place_label,
             "audience": scene.audience,
             "server": server,
             "tool": tool,
         }
-        if scene.place and self._saved_wakes().get(scene.place) != entry:
-            self._saved_wakes()[scene.place] = entry
+        if wake_place and self._saved_wakes().get(wake_place) != entry:
+            self._saved_wakes()[wake_place] = entry
             self._save_wakes()
 
     def _forget_wake(self, place: str) -> None:
@@ -1051,13 +1105,14 @@ class Mind:
         prefix, tool, newer = spec
         if scene.surface == "minecraft" and (scene.audience != "group" or scene.mode == "voice"):
             return None  # the game's reminder returns to the public conversation only
+        wake_place = self._wake_place(sid, scene)
         servers = (getattr(self, "servers", None) or {}).get(sid) or []
         server = next((s for s in servers if str(s.get("name", "")).startswith(prefix) and s.get("url")), None)
         if server is not None and newer:
             if scene.surface == "slack" and not self._slack_tendable(scene):
                 return (server, tool)  # threads, non-owner DMs, bot triggers use slack_follow_up
             offered_map = getattr(self, "wake_offered", None) or {}
-            offer_key = self._wake_offer_key(server, scene)
+            offer_key = self._wake_offer_key(server, scene, sid)
             if offer_key in offered_map:
                 tool = offered_map[offer_key][0]
                 if not tool:
@@ -1069,9 +1124,12 @@ class Mind:
                 return None
             # No session of this place is attached, as after a restart: the server the
             # tool was last found on, and the tool found there.
-            saved = self._saved_wakes().get(scene.place)
+            saved = self._saved_wakes().get(wake_place)
             if saved and saved.get("surface") == scene.surface:
-                server, tool = saved["server"], str(saved.get("tool") or tool)
+                if scene.surface == "direct" and scene.place == "direct" and saved.get("session") != sid:
+                    saved = None
+                if saved:
+                    server, tool = saved["server"], str(saved.get("tool") or tool)
         return (server, tool) if server is not None else None
 
     async def _probe_wake(self, sid: str, scene: Scene) -> None:
@@ -1087,7 +1145,8 @@ class Mind:
         if server is None:
             return
         preferred = WAKE_NOW.get(scene.surface)
-        offer_key = self._wake_offer_key(server, scene)
+        wake_place = self._wake_place(sid, scene)
+        offer_key = self._wake_offer_key(server, scene, sid)
         offered, asked = self.wake_offered.get(offer_key, ("", 0.0))
         failed_at = getattr(self, "wake_probe_failed", {}).get(offer_key, 0.0)
         last_attempt = max(asked, failed_at)
@@ -1095,11 +1154,20 @@ class Mind:
             try:
                 listed = await list_tools(self.http, server, timeout=3.0)
                 offered = next((name for name in (preferred, spec[1]) if name and name in listed), "")
+                if offered == "requested_return_schedule":
+                    # Amplifier lists requested_return_schedule even when externalReturns is off;
+                    # probe the read-only list tool to verify the capability is enabled for this chat.
+                    if "requested_return_list" not in listed:
+                        offered = ""
+                    else:
+                        probe = await call_tool(self.http, server, "requested_return_list", {}, timeout=3.0)
+                        if probe.get("isError"):
+                            offered = ""
                 self.wake_offered[offer_key] = (offered, now())
                 if hasattr(self, "wake_probe_failed"):
                     self.wake_probe_failed.pop(offer_key, None)
                 if not offered:
-                    self._wake_gone(scene.place)  # the server answered, and no such tool is on it
+                    self._wake_gone(wake_place)  # the server answered, and no such tool is enabled on it
             except Exception as error:
                 log.info("could not ask %s for its tools: %s", scene.surface, error)
                 if hasattr(self, "wake_probe_failed"):
@@ -1120,6 +1188,7 @@ class Mind:
         self._forget_wake(place)
         self._wake_refused(place, None)
         self.store.meta_set(f"wake:{place}", "0")
+        self.store.meta_set(f"wake-ids:{place}", "[]")
         # What was asked of a `WAKE_NOW` tool stays: if the tool returns, an id whose
         # outcome is unknown must be asked about again, not replaced.
 
@@ -1136,7 +1205,8 @@ class Mind:
         server, tool = found
         if tool == WAKE_NOW.get(scene.surface):
             return await self._ask_wake(scene, turn, server, tool, between=outside)
-        key, own = f"wake:{scene.place}", f"wake-own:{scene.place}"
+        wake_place = self._wake_place(sid, scene)
+        key, own = f"wake:{wake_place}", f"wake-own:{wake_place}"
         if turn is not None and turn.own_follow_up:
             # The connector keeps one reminder per conversation and the agent has just
             # set it, replacing any of ours. Remember until when: setting ours before
@@ -1152,27 +1222,29 @@ class Mind:
             pass
         wait = self._next_wake(scene)
         if wait is None or wait > float(self.config.mind("followup_chain_horizon_hours", 24)) * 3600:
-            self.quiet_hops.pop(scene.place, None)
+            self.quiet_hops.pop(wake_place, None)
             if wait is None:
-                self._wake_refused(scene.place, None)  # nothing is owed there, so nothing is being refused
+                self._wake_refused(wake_place, None)  # nothing is owed there, so nothing is being refused
             return False
         after = int(min(3600, max(5, wait + 2)))
         if turn is None and not outside:
             # A wake-up that found nothing to deliver. It should only happen on the way
             # to something due later; never let it turn into a tight loop.
-            hops = self.quiet_hops.get(scene.place, 0) + 1
-            self.quiet_hops[scene.place] = hops
+            hops = self.quiet_hops.get(wake_place, 0) + 1
+            self.quiet_hops[wake_place] = hops
             after = max(after, 30)
             if hops > 40:
-                log.warning("wake chain for %s stopped after %d quiet hops with nothing delivered", scene.place, hops)
+                log.warning("wake chain for %s stopped after %d quiet hops with nothing delivered", wake_place, hops)
                 return False
         else:
-            self.quiet_hops.pop(scene.place, None)
+            self.quiet_hops.pop(wake_place, None)
         if turn is not None and scene.wake:
             # This turn was itself a wake-up and left something undelivered: a chat line
             # the connector refused, a turn cut short. Come back, but not at once, and
             # more slowly each time it happens again.
-            after = max(after, min(3600, 300 * 2 ** max(0, self.wake_misses.get(scene.place, 1) - 1)))
+            after = max(after, min(3600, 300 * 2 ** max(0, self.wake_misses.get(wake_place, 1) - 1)))
+        if tool == "requested_return_schedule":
+            after = max(10, after)
         # One wake-up per place is enough. Every turn ends here, and without this each
         # one schedules its own, so they all fire together when the thought comes due.
         fire_at = now() + after
@@ -1184,30 +1256,41 @@ class Mind:
             return True
         if tending and armed and now() < armed + WAKE_GRACE:
             return True  # one is set, or is waiting for the connector to admit it
-        goal = f"[vigil:wake:{secrets.token_hex(5)}] Return to this conversation when something you are holding for it is due. Stay quiet if nothing is ready."
+        wake_id = secrets.token_hex(5)
+        goal = f"[vigil:wake:{wake_id}] Return to this conversation when something you are holding for it is due. Stay quiet if nothing is ready."
+        if tool == "requested_return_schedule":
+            call_args: dict[str, Any] = {
+                "requestId": f"vigil-wake-{wake_id}",
+                "afterSeconds": after,
+                "purpose": goal,
+            }
+        else:
+            call_args = {"after_seconds": after, "goal": goal}
         try:
-            result = await call_tool(self.http, server, tool, {"after_seconds": after, "goal": goal}, timeout=5.0)
+            result = await call_tool(self.http, server, tool, call_args, timeout=5.0)
             if result.get("isError"):
                 # A refusal is an answer (the conversation is stopped, or has effects
                 # to settle): nothing is set, and recording it as set would hide that.
                 raise WakeRefused(refusal_words(result))
             self.store.meta_set(key, str(fire_at))
-            self._wake_refused(scene.place, None)
+            if tool == "requested_return_schedule":
+                self._record_armed_wake_id(wake_place, wake_id)
+            self._wake_refused(wake_place, None)
             return True
         except Exception as error:
             # Only a refusal's own words are kept. A transport error can name the
             # connector's address, and the record is in the state database.
             http = re.search(r"HTTP \d{3}", str(error))
             reason = str(error) if isinstance(error, WakeRefused) else f"the connector answered {http.group(0)}" if http else f"the connector could not be reached ({type(error).__name__})"
-            if await self._wake_tool_gone(scene, server, tool):
+            if await self._wake_tool_gone(sid, scene, server, tool):
                 return False
-            count = self._wake_refused(scene.place, reason)
-            log.info("wake not armed for %s (%d in a row): %s", scene.place, count, error)
+            count = self._wake_refused(wake_place, reason)
+            log.info("wake not armed for %s (%d in a row): %s", wake_place, count, error)
             if "HTTP 401" in str(error) or "HTTP 403" in str(error):
                 # The connector's credential changed. The descriptor this session was given
                 # is no use until the connector loads the session again with a new one.
-                self._forget_wake(scene.place)
-                self.wake_offered[self._wake_offer_key(server, scene)] = ("", now())
+                self._forget_wake(wake_place)
+                self.wake_offered[self._wake_offer_key(server, scene, sid)] = ("", now())
             elif tending:
                 # A refusal or an unreachable connector: look again after a while, not on
                 # every pass, and less often while the answer stays the same. Half an hour
@@ -1215,19 +1298,29 @@ class Mind:
                 self.store.meta_set(key, str(now() - WAKE_GRACE + min(1800, 300 * 2 ** min(count - 1, 6))))
             return False
 
-    async def _wake_tool_gone(self, scene: Scene, server: dict[str, Any], tool: str) -> bool:
-        """After a call that failed: whether the connector answers and no longer lists the
-        tool. Some versions of a connector have no such tool, and a server may answer a
-        call to a missing tool as an error or as a refusal. Asking again is then no use."""
+    async def _wake_tool_gone(self, sid: str, scene: Scene, server: dict[str, Any], tool: str) -> bool:
+        """After a call that failed: whether the connector answers and no longer lists or
+        enables the tool. Some versions of a connector have no such tool, and a server may
+        answer a call to a missing/disabled tool as an error or refusal. Asking again is then no use."""
         if not WAKE_TOOLS[scene.surface][2]:
             return False
         try:
-            if tool in await list_tools(self.http, server, timeout=3.0):
+            listed = await list_tools(self.http, server, timeout=3.0)
+            still_present = tool in listed
+            if still_present and tool == "requested_return_schedule":
+                if "requested_return_list" not in listed:
+                    still_present = False
+                else:
+                    probe = await call_tool(self.http, server, "requested_return_list", {}, timeout=3.0)
+                    if probe.get("isError"):
+                        still_present = False
+            if still_present:
                 return False
         except Exception:
             return False  # it cannot be asked just now: keep the failure, and try again later
-        self.wake_offered[self._wake_offer_key(server, scene)] = ("", now())
-        self._wake_gone(scene.place)
+        wake_place = self._wake_place(sid, scene)
+        self.wake_offered[self._wake_offer_key(server, scene, sid)] = ("", now())
+        self._wake_gone(wake_place)
         return True
 
     def _wake_asked(self, place: str) -> dict[str, Any]:
@@ -1362,7 +1455,7 @@ class Mind:
             # id asked before, that says nothing about the earlier request, which stands.
             answer = "refused" if not repeat and http and http.group(0) in ("HTTP 401", "HTTP 403", "HTTP 404") else "unknown"
             reason = f"the connector answered {http.group(0)}" if http else f"the connector could not be reached ({type(error).__name__})"
-            if await self._wake_tool_gone(scene, server, tool):
+            if await self._wake_tool_gone(scene.session, scene, server, tool):
                 return False
             if http and http.group(0) in ("HTTP 401", "HTTP 403"):
                 # The connector's credential changed. The descriptor this session was given
@@ -1427,7 +1520,7 @@ class Mind:
             scene = Scene(
                 session=sid,
                 surface=str(saved.get("surface") or ""),
-                place=place,
+                place=str(saved.get("place") or place),
                 place_label=str(saved.get("label") or ""),
                 audience=str(saved.get("audience") or "group"),
             )

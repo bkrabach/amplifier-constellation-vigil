@@ -608,6 +608,9 @@ def read(session: str, blocks: list[dict[str, Any]], meta: dict[str, Any] | None
             scene.heard = "\n\n".join(user_texts)
             scene.place = "direct"
             scene.place_label = "a direct session"
+            if scene.heard.lstrip().startswith("[Requested return "):
+                found = KEEPALIVE.search(scene.heard)
+                scene.mode, scene.wake, scene.reminder = "continuation", (found.group(1) if found else None), True
     except Exception:  # a reader must never break a turn
         scene.heard = scene.heard or "\n\n".join(user_texts)
 
