@@ -67,6 +67,9 @@ class Scene:
     #: This turn was started by the connector's one reminder for the conversation
     #: coming due, whoever set it. Other continuation turns leave that reminder pending.
     reminder: bool = False
+    #: Fallback quiet participation-decision turn ("Decide quietly...") from an adapter
+    #: without host-owned attention. Relayed without brief/triage/journaling.
+    deciding: bool = False
     #: The source's own id for the message that started this turn, when it has one.
     source_id: str | None = None
     #: The experience shows nobody the text that ends a turn: what the agent says
@@ -230,7 +233,7 @@ def _instance(scene: Scene, text: str) -> None:
 
 def _slack(scene: Scene, text: str) -> bool:
     at = text.find(_SLACK_MARK)
-    if not text.startswith("Slack conversation delivery.") or at < 0:
+    if not text.startswith(("Slack conversation delivery.", "Decide quietly whether you should contribute")) or at < 0:
         return False
     data = _json_tail(text, at + len(_SLACK_MARK))
     if not isinstance(data, dict):
@@ -289,7 +292,10 @@ def _slack(scene: Scene, text: str) -> bool:
         note = json.dumps(data.get("accepted_work_continuation")) + str(data.get("continuation_note") or "")
         found = KEEPALIVE.search(note)
         scene.wake = found.group(1) if found else None
-    elif "\nRead the room." in text[:400] or "Decide quietly" in text[:600]:
+    elif text.lstrip().startswith("Decide quietly"):
+        scene.mode = "ambient"
+        scene.deciding = True
+    elif "\nRead the room." in text[:400]:
         scene.mode = "ambient"
     return True
 
@@ -553,24 +559,78 @@ def steering_heard(blocks: list[Any], names: dict[str, str] | None = None) -> st
     return "\n".join(lines)
 
 
-def steering_overheard(blocks: list[Any], self_handle: str | None = None) -> list[tuple[str, Who, str, float]]:
-    """Game chat that arrives while a turn is running, as overheard entries.
+def _slack_steering_overheard(
+    text: str,
+    self_handle: str | None = None,
+    names: dict[str, str] | None = None,
+) -> tuple[str, Who, str, float] | None:
+    """Extract a Slack peer awareness message from an incremental steering update."""
+    at_idx = text.find(_SLACK_UPDATE)
+    if at_idx < 0:
+        return None
+    data = _json_tail(text, at_idx + len(_SLACK_UPDATE))
+    if not isinstance(data, dict):
+        return None
+    conv = data.get("conversation") or {}
+    team = str(conv.get("workspace") or conv.get("team") or "")
+    channel = str(conv.get("channel") or "")
+    said = data.get("awareness_input")
+    if not team or not channel or not isinstance(said, dict) or said.get("deleted"):
+        return None
+    body = str(said.get("text") or "")
+    if not body.strip():
+        return None
+    ts_str = str(said.get("ts") or "")
+    sender = str(said.get("sender") or "")
+    own_handle = self_handle or str(data.get("your_slack_user_id") or "")
+    if not ts_str or not sender or (own_handle and sender == own_handle):
+        return None
+    known_names: dict[str, str] = {}
+    for member in data.get("participants_from_slack") or []:
+        if isinstance(member, dict) and member.get("id") and member.get("name"):
+            known_names[str(member["id"])] = str(member["name"])
+    if names:
+        known_names.update({k: v for k, v in names.items() if v})
+    try:
+        ts_val = float(ts_str)
+    except (TypeError, ValueError):
+        ts_val = 0.0
+    namespace = f"slack:{team}"
+    return (
+        f"{namespace}:{channel}:{ts_str}",
+        Who(namespace, sender, known_names.get(sender, ""), bool(said.get("bot"))),
+        body[:4000],
+        ts_val,
+    )
 
-    The game connector sends each public line said during a turn as an update, and does
-    not start a turn for it afterwards. Each line has its own speaker and id, so memory
-    keeps it once, under the person who said it. Never raises."""
+
+def steering_overheard(
+    blocks: list[Any],
+    self_handle: str | None = None,
+    names: dict[str, str] | None = None,
+) -> list[tuple[str, Who, str, float]]:
+    """Chat lines that arrive while a turn is running (Minecraft or Slack), as overheard entries.
+
+    Each line carries its own speaker and source id so memory keeps it once under the
+    person or peer agent who said it, deduplicated against later history snapshots.
+    Never raises."""
     found: list[tuple[str, Who, str, float]] = []
     for block in blocks or []:
         try:
             text = str(block.get("text") or "") if isinstance(block, dict) and block.get("type") == "text" else ""
-            if not text.startswith(_GAME_UPDATE):
+            if not text:
                 continue
-            at = text.find("\n{")
-            data = _json_tail(text, at + 1) if at >= 0 else None
-            for message in (data.get("messages") or []) if isinstance(data, dict) else []:
-                entry = _game_line(message, self_handle)
-                if entry:
-                    found.append(entry)
+            if text.startswith(_GAME_UPDATE):
+                at = text.find("\n{")
+                data = _json_tail(text, at + 1) if at >= 0 else None
+                for message in (data.get("messages") or []) if isinstance(data, dict) else []:
+                    entry = _game_line(message, self_handle)
+                    if entry:
+                        found.append(entry)
+                continue
+            slack_entry = _slack_steering_overheard(text, self_handle, names)
+            if slack_entry is not None:
+                found.append(slack_entry)
         except Exception:  # a reader must never break a turn
             continue
     return found
