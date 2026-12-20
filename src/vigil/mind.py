@@ -615,7 +615,7 @@ class Mind:
             scene.heard = surfaces.with_updates(scene.heard, added)
         if scene.surface in ("minecraft", "slack") and scene.audience == "group":
             try:
-                lines = surfaces.steering_overheard(params.get("prompt") or [], scene.self_handle, names)
+                lines = surfaces.steering_overheard(params.get("prompt") or [], scene.self_handle, names, surface=scene.surface)
                 if lines:
                     self.memory.overhear(dataclasses.replace(scene, overheard=lines))
             except Exception:  # memory must never hold up input on its way to the runtime
@@ -647,9 +647,20 @@ class Mind:
         self.memory.overhear(scene)
         if scene.deciding:
             # Fallback ambient participation-decision turn from an adapter without host
-            # attention: retain overheard room history, then relay untouched without a
-            # presence brief, triage call, journal entry, or wake arming.
-            return await link.runtime.request("session/prompt", params)
+            # attention: retain overheard room history and isolate in-flight scene/turn
+            # state so concurrent prompts/wakes see the session busy and never consult
+            # a stale prior scene, while skipping brief, triage, journaling, and wakes.
+            previous_scene = self.scenes.get(sid)
+            self.scenes[sid] = scene
+            self.turns[sid] = Turn(SPEECH_TOOLS.get(scene.surface))
+            try:
+                return await link.runtime.request("session/prompt", params)
+            finally:
+                self.turns.pop(sid, None)
+                if previous_scene is not None:
+                    self.scenes[sid] = previous_scene
+                else:
+                    self.scenes.pop(sid, None)
         self.scenes[sid] = scene
         await self._probe_wake(sid, scene)
         turn = self.turns[sid] = Turn(SPEECH_TOOLS.get(scene.surface))

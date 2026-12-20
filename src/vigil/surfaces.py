@@ -27,6 +27,10 @@ _SLACK_MARK = "Latest conversation projection:\n"
 #: A Slack update that arrives while a turn is running: guidance, this line, then one JSON
 #: object with the original `trigger` and, for a peer's message, an `awareness_input`.
 _SLACK_UPDATE = "Incremental conversation update:\n"
+_SLACK_AWARENESS_PREFIX = "Peer awareness for the already authorized active work, in source arrival order."
+_SLACK_DECIDING_PREFIX = "Decide quietly whether you should contribute"
+_PROJECTION_META = "com.microsoft.amplifier.conversation-projection"
+_SNAPSHOT_META = "com.microsoft.amplifier.context-snapshot"
 #: A game update that arrives while a turn is running: guidance, then one JSON object
 #: whose `messages` are the public chat lines said since the last one.
 _GAME_UPDATE = "Public Minecraft conversation updates"
@@ -231,9 +235,35 @@ def _instance(scene: Scene, text: str) -> None:
         scene.binding = {"owner": True, "provider_id": "", "conversation_id": "", "thread_id": "", "actor_id": "", "label": "", "surface": ""}
 
 
-def _slack(scene: Scene, text: str) -> bool:
+def _is_attested_slack_deciding(
+    scene: Scene,
+    block: dict[str, Any] | None,
+    meta: dict[str, Any] | None,
+) -> bool:
+    """Require connector/host metadata before bypassing brief/triage for a deciding turn."""
+    binding = scene.binding or {}
+    if str(binding.get("surface") or "").lower() == "slack" or str(binding.get("provider_id") or "").startswith("slack:"):
+        return True
+    proj = (meta or {}).get(_PROJECTION_META)
+    if isinstance(proj, dict) and str(proj.get("surface") or "").lower() == "slack":
+        return True
+    snap = ((block or {}).get("_meta") or {}).get(_SNAPSHOT_META)
+    if isinstance(snap, dict) and snap.get("label") == "participation decision":
+        return True
+    return False
+
+
+def _slack(
+    scene: Scene,
+    text: str,
+    block: dict[str, Any] | None = None,
+    meta: dict[str, Any] | None = None,
+) -> bool:
     at = text.find(_SLACK_MARK)
-    if not text.startswith(("Slack conversation delivery.", "Decide quietly whether you should contribute")) or at < 0:
+    is_deciding_prose = text.startswith(_SLACK_DECIDING_PREFIX)
+    if not (text.startswith("Slack conversation delivery.") or is_deciding_prose) or at < 0:
+        return False
+    if is_deciding_prose and not _is_attested_slack_deciding(scene, block, meta):
         return False
     data = _json_tail(text, at + len(_SLACK_MARK))
     if not isinstance(data, dict):
@@ -292,7 +322,7 @@ def _slack(scene: Scene, text: str) -> bool:
         note = json.dumps(data.get("accepted_work_continuation")) + str(data.get("continuation_note") or "")
         found = KEEPALIVE.search(note)
         scene.wake = found.group(1) if found else None
-    elif text.lstrip().startswith("Decide quietly"):
+    elif is_deciding_prose:
         scene.mode = "ambient"
         scene.deciding = True
     elif "\nRead the room." in text[:400]:
@@ -564,7 +594,12 @@ def _slack_steering_overheard(
     self_handle: str | None = None,
     names: dict[str, str] | None = None,
 ) -> tuple[str, Who, str, float] | None:
-    """Extract a Slack peer awareness message from an incremental steering update."""
+    """Extract a Slack peer awareness message from an incremental steering update.
+
+    Requires the Slack Connector's peer-awareness envelope prefix so untrusted
+    attachment text blocks cannot forge an attributed overheard record."""
+    if not text.startswith(_SLACK_AWARENESS_PREFIX):
+        return None
     at_idx = text.find(_SLACK_UPDATE)
     if at_idx < 0:
         return None
@@ -608,19 +643,26 @@ def steering_overheard(
     blocks: list[Any],
     self_handle: str | None = None,
     names: dict[str, str] | None = None,
+    surface: str | None = None,
 ) -> list[tuple[str, Who, str, float]]:
     """Chat lines that arrive while a turn is running (Minecraft or Slack), as overheard entries.
 
     Each line carries its own speaker and source id so memory keeps it once under the
     person or peer agent who said it, deduplicated against later history snapshots.
-    Never raises."""
+    Slack awareness is read only from the first non-Instance text block (never
+    attachment blocks). Never raises."""
     found: list[tuple[str, Who, str, float]] = []
+    saw_content_block = False
     for block in blocks or []:
         try:
-            text = str(block.get("text") or "") if isinstance(block, dict) and block.get("type") == "text" else ""
-            if not text:
+            if not isinstance(block, dict) or block.get("type") != "text":
                 continue
-            if text.startswith(_GAME_UPDATE):
+            text = str(block.get("text") or "")
+            if not text.strip() or _is_instance_block(block, text) or text.startswith("[Original input reference]"):
+                continue
+            is_first_content = not saw_content_block
+            saw_content_block = True
+            if surface in (None, "minecraft") and text.startswith(_GAME_UPDATE):
                 at = text.find("\n{")
                 data = _json_tail(text, at + 1) if at >= 0 else None
                 for message in (data.get("messages") or []) if isinstance(data, dict) else []:
@@ -628,9 +670,10 @@ def steering_overheard(
                     if entry:
                         found.append(entry)
                 continue
-            slack_entry = _slack_steering_overheard(text, self_handle, names)
-            if slack_entry is not None:
-                found.append(slack_entry)
+            if surface in (None, "slack") and is_first_content:
+                slack_entry = _slack_steering_overheard(text, self_handle, names)
+                if slack_entry is not None:
+                    found.append(slack_entry)
         except Exception:  # a reader must never break a turn
             continue
     return found
@@ -658,13 +701,16 @@ def read(session: str, blocks: list[dict[str, Any]], meta: dict[str, Any] | None
         structured = _turn_facts(session, blocks or [])
         if structured is not None:
             return structured
+        user_blocks: list[dict[str, Any]] = []
         for block, text in _texts(blocks or []):
             if _is_instance_block(block, text):
                 _instance(scene, text)
             else:
+                user_blocks.append(block)
                 user_texts.append(text)
         first = user_texts[0] if user_texts else ""
-        if not (_slack(scene, first) or _conversations(scene, first, meta) or _minecraft(scene, user_texts)):
+        first_block = user_blocks[0] if user_blocks else None
+        if not (_slack(scene, first, first_block, meta) or _conversations(scene, first, meta) or _minecraft(scene, user_texts)):
             scene.heard = "\n\n".join(user_texts)
             scene.place = "direct"
             scene.place_label = "a direct session"
