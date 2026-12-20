@@ -51,8 +51,39 @@ REPOSITORY = "microsoft/amplifier-constellation-runtime"
 #: of that turn only a different call to a tool the server marks read-only is sent;
 #: the next turn is unaffected. 0.15.15 changed only the ChatGPT model catalog.
 #: Neither changes a tool definition.
+#: From 0.15.22 a remembered `Always allow` rule for an MCP tool (approval-policy
+#: profile, client-negotiated) matches any call to that tool, not only one with
+#: identical arguments. It still binds the connection, tool name, input schema,
+#: read-only flag and workspace policy; built-in workspace and computer tools
+#: stay exact. No tool definition changes.
 RELEASES: dict[str, dict[str, dict[str, str]]] = {
     # Verified against SHA256SUMS, per-package manifests, and unpacked binaries.
+    "0.15.22": {
+        "linux-aarch64": {
+            "asset_sha256": "8d559140cd64929cb17e3e043ce41369bb2df76104730d938b0a4e78f7a640d5",
+            "binary_sha256": "f7e0e7aaffd19b8e9d9be96ecc5ab966bd2e2dd40f364c8b1ff53db5711803be",
+        },
+        "linux-x86_64": {
+            "asset_sha256": "fa9aa5f15e17d77602f9a91c19d0172d49814684c43b4f20ad75ad442403bde7",
+            "binary_sha256": "3e4a5c9b3da7a33fcb974a33efd5e61c500cd6e05efba488aeba307c9b112d42",
+        },
+        "macos-aarch64": {
+            "asset_sha256": "08ec70dc0d833fefc8d2e40ed8793fae1629379de216111dee040cf67737266f",
+            "binary_sha256": "947cf1fb76d911161f71b8f2cc00165bacd7f01c57cb4eb734f12cefccad1608",
+        },
+        "macos-x86_64": {
+            "asset_sha256": "77cce6e3ba98bd44f7cfe70cc2f19112d0910ed4a92375f344e928d1bc4b7ef4",
+            "binary_sha256": "23ecc00acfb94306988eda81875032c8f449f65b8dd69c6772e5ee5aa2936065",
+        },
+        "windows-x86_64": {
+            "asset_sha256": "5bda25de5766ae136478d165168e10ada2747663eb30224ba920f90ec77dbb05",
+            "binary_sha256": "f9e9e1bf6f67489fbb382c86b2104fe0f1168dbe08de83a9720413ab52380283",
+        },
+        "windows-aarch64": {
+            "asset_sha256": "eb00f4d59a9487bf4329420a349e81f2437abc7948fec383309791eb36976cac",
+            "binary_sha256": "18a53153976da8462ec20fa6a66af72868d0f42543ded8e80dd0b1ef900b2693",
+        },
+    },
     "0.15.21": {
         "linux-aarch64": {
             "asset_sha256": "10b5dc36be8d4206ae7ae0d4f0b6f7faa9d2e084b3bc3a4028d6a2b228b844ed",
@@ -168,7 +199,7 @@ RELEASES: dict[str, dict[str, dict[str, str]]] = {
         },
     },
 }
-DEFAULT_VERSION = "0.15.21"
+DEFAULT_VERSION = "0.15.22"
 
 #: Mind tools that change Vigil's own memory. The engine is told it may call them
 #: without asking, since nothing outside Vigil is affected.

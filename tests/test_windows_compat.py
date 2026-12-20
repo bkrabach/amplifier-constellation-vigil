@@ -41,14 +41,14 @@ def test_file_lock_blocks_second_holder(tmp_path: Path) -> None:
 
 
 def test_runtime_pins_include_windows_targets_and_zip_extraction(tmp_path: Path) -> None:
-    pins = engine.RELEASES["0.15.21"]
+    pins = engine.RELEASES["0.15.22"]
     for key in ("windows-x86_64", "windows-aarch64"):
         assert key in pins
         assert len(pins[key]["asset_sha256"]) == 64
         assert len(pins[key]["binary_sha256"]) == 64
 
     fake_exe = b"MZ-fake-agent-runtime-binary"
-    archive = tmp_path / "agent-runtime-0.15.21-windows-x86_64.zip"
+    archive = tmp_path / "agent-runtime-0.15.22-windows-x86_64.zip"
     with zipfile.ZipFile(archive, "w") as zf:
         zf.writestr("agent-runtime.exe", fake_exe)
 

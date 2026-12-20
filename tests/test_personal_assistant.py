@@ -70,13 +70,22 @@ def test_platform_detection(monkeypatch, system, arch, key):
 
 
 def test_official_pins_are_exact():
-    assert engine.DEFAULT_VERSION == "0.15.21"
+    import tomllib
+    import vigil
+
+    pyproject = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8"))
+    assert vigil.__version__ == pyproject["project"]["version"]
+    assert engine.DEFAULT_VERSION == "0.15.22"
+    assert engine.RELEASES["0.15.22"]["macos-aarch64"] == {
+        "asset_sha256": "08ec70dc0d833fefc8d2e40ed8793fae1629379de216111dee040cf67737266f",
+        "binary_sha256": "947cf1fb76d911161f71b8f2cc00165bacd7f01c57cb4eb734f12cefccad1608",
+    }
     assert engine.RELEASES["0.15.21"]["macos-aarch64"] == {
         "asset_sha256": "406f81618c8e0a177e2c004962b4b8b5529dab8c0ec9f22f6f8ecfa5e1a7903c",
         "binary_sha256": "88626b3f18d09d45d8947050cb712c97bb91fedad3e00c763e2693cc535db157",
     }
     assert engine.RELEASES["0.15.20"]["macos-x86_64"]["binary_sha256"] == "6ccbb009274786e52726c8e9e311bfd264c400a0b117bd333295856c546b9eba"
-    for version, expected in (("0.15.20", 4), ("0.15.21", 6)):
+    for version, expected in (("0.15.20", 4), ("0.15.21", 6), ("0.15.22", 6)):
         assert len(engine.RELEASES[version]) == expected
         for pin in engine.RELEASES[version].values():
             assert all(len(bytes.fromhex(value)) == 32 for value in pin.values())
@@ -485,7 +494,7 @@ def test_status_and_monitors_auth_and_outbox_http_retired(config):
                 control = {"Authorization": "Bearer control"}
                 report = await (await client.get("/status", headers=control)).json()
                 assert report["safe_idle"] and report["daemon_pid"] == os.getpid()
-                assert report["pinned_runtime"]["version"] == "0.15.21"
+                assert report["pinned_runtime"]["version"] == "0.15.22"
                 daemon.monitors.active = True
                 assert not (await (await client.get("/status", headers=control)).json())["safe_idle"]
                 daemon.monitors.active = False
@@ -534,7 +543,7 @@ def test_self_status_offline_is_unknown_not_safe_idle(config, monkeypatch, capsy
     cli.cmd_self_status(argparse.Namespace(home=str(config.home), json=True))
     result = json.loads(capsys.readouterr().out)
     assert result["safe_idle"] is False and result["active_turns"] is None
-    assert result["daemon_status"] == "unavailable" and result["pinned_runtime"]["version"] == "0.15.21"
+    assert result["daemon_status"] == "unavailable" and result["pinned_runtime"]["version"] == "0.15.22"
 
 
 def test_delivery_rechecks_quiet_hours_and_preserves_exception(config, store, monkeypatch):

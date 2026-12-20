@@ -51,7 +51,7 @@ bash install.sh --name Polaris --owner-name Ada \
   --identity slack:T0123456=U0ABCDEF
 ```
 
-This creates `~/.local/share/vigil/polaris` with its own Python environment and Runtime 0.15.21, checked against pinned archive and binary hashes. Linux gets a `vigil-polaris` systemd user service; macOS gets `~/Library/LaunchAgents/io.vigil.polaris.plist`. The checkout is not needed afterwards. Then, on Linux:
+This creates `~/.local/share/vigil/polaris` with its own Python environment and Runtime 0.15.22, checked against pinned archive and binary hashes. Linux gets a `vigil-polaris` systemd user service; macOS gets `~/Library/LaunchAgents/io.vigil.polaris.plist`. The checkout is not needed afterwards. Then, on Linux:
 
 ```bash
 VIGIL=~/.local/share/vigil/polaris/venv/bin/vigil
