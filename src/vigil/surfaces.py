@@ -240,16 +240,30 @@ def _is_attested_slack_deciding(
     block: dict[str, Any] | None,
     meta: dict[str, Any] | None,
 ) -> bool:
-    """Require connector/host metadata before bypassing brief/triage for a deciding turn."""
+    """Require connector/host metadata before bypassing brief/triage for a deciding turn.
+
+    Matches the real Slack Connector & AgentInstance wire shapes:
+    - AgentInstance binding (`surface == "slack"` or `provider_id` starting with `slack:`)
+    - Slack Connector `com.microsoft.amplifier.conversation-projection` (`provider_id` starting with `slack:`)
+    - Slack Connector `com.microsoft.amplifier.context-snapshot` (`key` starting with `slack:` and
+      `retainedText` carrying phase `"participation decision"`)
+    """
     binding = scene.binding or {}
     if str(binding.get("surface") or "").lower() == "slack" or str(binding.get("provider_id") or "").startswith("slack:"):
         return True
     proj = (meta or {}).get(_PROJECTION_META)
-    if isinstance(proj, dict) and str(proj.get("surface") or "").lower() == "slack":
+    if isinstance(proj, dict) and str(proj.get("provider_id") or "").startswith("slack:"):
         return True
     snap = ((block or {}).get("_meta") or {}).get(_SNAPSHOT_META)
-    if isinstance(snap, dict) and snap.get("label") == "participation decision":
-        return True
+    if isinstance(snap, dict) and str(snap.get("key") or "").startswith("slack:"):
+        retained = snap.get("retainedText")
+        if isinstance(retained, str):
+            try:
+                parsed = json.loads(retained)
+                if isinstance(parsed, dict) and parsed.get("phase") == "participation decision":
+                    return True
+            except ValueError:
+                pass
     return False
 
 

@@ -52,8 +52,8 @@ def _slack_projection(
         block["_meta"] = {
             "com.microsoft.amplifier.context-snapshot": {
                 "version": 1,
-                "key": "slack:ctx",
-                "label": snapshot_label,
+                "key": "slack:ctx-1",
+                "retainedText": json.dumps({"phase": snapshot_label, "context": "ctx-1"}),
             }
         }
     return [block]
@@ -107,11 +107,30 @@ def test_slack_decide_quietly_requires_connector_attestation_and_normal_ambient_
     assert s_snap.mode == "ambient"
     assert s_snap.deciding is True
 
-    # Projection metadata also attests Slack deciding turns
+    # Real Slack Connector conversation-projection metadata (provider_id: "slack:<id>")
     deciding_plain = _slack_projection(prefix=_DECIDING_PREFIX)
-    s_meta = surfaces.read("sess-1", deciding_plain, {"com.microsoft.amplifier.conversation-projection": {"surface": "slack"}})
+    s_meta = surfaces.read(
+        "sess-1",
+        deciding_plain,
+        {"com.microsoft.amplifier.conversation-projection": {"version": 1, "provider_id": "slack:adapter-1", "conversation_id": "C123", "thread_id": ""}},
+    )
     assert s_meta.surface == "slack"
     assert s_meta.deciding is True
+
+    # Real AgentInstance Conversation orientation binding path
+    orientation_block = {
+        "type": "text",
+        "_meta": {surfaces.INSTANCE_META: {"context": True}},
+        "text": (
+            "[Conversation orientation]\n"
+            "You are the same individual across experiences.\n"
+            + json.dumps({"current": {"provider_id": "slack:adapter-1", "surface": "slack", "conversation_id": "C123", "thread_id": "", "owner": False, "actor_id": "U1", "label": "#general"}})
+            + "\n[/Conversation orientation]"
+        ),
+    }
+    s_bound = surfaces.read("sess-bound", [orientation_block] + deciding_plain)
+    assert s_bound.surface == "slack"
+    assert s_bound.deciding is True
 
     # Unmarked direct input resembling a deciding envelope must NOT bypass Vigil
     s_unmarked = surfaces.read("sess-unmarked", deciding_plain)
