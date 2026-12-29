@@ -973,6 +973,122 @@ def test_telemetry_redact_text_truncation_boundary_zero_leak_and_no_false_positi
         assert redact_text(benign) == benign
 
 
+def test_telemetry_redact_text_clipped_prefixes_prefixed_keys_non_http_urls_and_linear_time():
+    """Clipped ASIA/Bearer/Basic, prefixed cred keys, non-HTTP URL userinfo redact cleanly in linear O(n) time."""
+    from vigil.memory import clip
+
+    # 1. Clipped ASIA + short Bearer/Basic before unicode or ASCII ellipsis.
+    synth_asia_prefix = "AS" + "IA" + "ZP83" + "B7GP" + "VD46MV9"
+    synth_short_tok = "qJw" + "hroz"
+    synth_tiny_tok = "qJ" + "w"
+    synth_basic_tok = "dXNl" + "cjp"
+
+    assert redact_text(f"{synth_asia_prefix}\u2026") == "[REDACTED]\u2026"
+    assert redact_text(f"{synth_asia_prefix}...") == "[REDACTED]..."
+    assert redact_text(f"Bearer {synth_short_tok}\u2026") == "Bearer [REDACTED]\u2026"
+    assert redact_text(f"Bearer {synth_short_tok}...") == "Bearer [REDACTED]"
+    assert redact_text(f"Bearer {synth_tiny_tok}...") == "Bearer [REDACTED]..."
+    assert redact_text(f"Basic {synth_basic_tok}\u2026") == "Basic [REDACTED]\u2026"
+    assert redact_text(f"Basic {synth_tiny_tok}...") == "Basic [REDACTED]..."
+
+    # Upstream clip() ending in clipped ASIA or short Bearer leaks 0 secret chars.
+    for tail, marker in (
+        (f"aws {synth_asia_prefix}XYZZ", synth_asia_prefix[:8]),
+        (f"hdr Bearer {synth_short_tok}99999", synth_short_tok[:4]),
+    ):
+        pad = 499 - len(tail) + 4
+        clipped = clip(("w " * 260)[:pad] + tail, 500)
+        out_clipped = redact_text(clipped)
+        assert marker not in out_clipped
+        assert "[REDACTED]" in out_clipped
+
+    # 2. Prefixed credential names in free text, quoted values, query strings, and dicts.
+    v1 = "val_" + "db_" + "987654"
+    v2 = "val_" + "gh_" + "abcdef"
+    v3 = "val_" + "slk_" + "112233"
+    v4 = "val_" + "oai_" + "445566"
+    v5 = "val_" + "my_" + "778899"
+    v6 = "val_" + "ses_" + "aabbcc"
+    v7 = "val_" + "djg_" + "ddeeff"
+    v8 = "val_" + "upw_" + "001122"
+    v9 = "val_" + "stk_" + "334455"
+    v10 = "val_" + "pk_" + "667788"
+    v11 = "val_" + "crd_" + "990011"
+    v12 = "val_" + "pwd_" + "223344"
+    v13 = "val_" + "sak_" + "556677"
+
+    prefixed_line = (
+        f"DB_PASSWORD={v1} GITHUB_TOKEN={v2} SLACK_BOT_TOKEN={v3} OPENAI_API_KEY={v4} "
+        f"my_secret={v5} session_token={v6} DJANGO_SECRET_KEY='{v7}' "
+        f"userPassword={v8} sessionToken={v9} SSH_PRIVATE_KEY=\"{v10}\" "
+        f"aws_credentials={v11} db_pwd={v12} AWS_SECRET_ACCESS_KEY={v13} "
+        f"https://api.example.com/v1?github_token={v2}&openai_api_key={v4}"
+    )
+    redacted_prefixed = redact_text(prefixed_line)
+    for leaked in (v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13):
+        assert leaked not in redacted_prefixed
+    assert "DB_PASSWORD=[REDACTED]" in redacted_prefixed
+    assert "DJANGO_SECRET_KEY='[REDACTED]'" in redacted_prefixed
+    assert 'SSH_PRIVATE_KEY="[REDACTED]"' in redacted_prefixed
+    assert "userPassword=[REDACTED]" in redacted_prefixed
+    assert "sessionToken=[REDACTED]" in redacted_prefixed
+    assert "AWS_SECRET_ACCESS_KEY=[REDACTED]" in redacted_prefixed
+    assert "?github_token=[REDACTED]&openai_api_key=[REDACTED]" in redacted_prefixed
+
+    redacted_dict = redact_value({"AWS_SECRET_ACCESS_KEY": v13, "db_pwd": v12, "userPassword": v8, "author": "Ada"})
+    assert redacted_dict == {"AWS_SECRET_ACCESS_KEY": "[REDACTED]", "db_pwd": "[REDACTED]", "userPassword": "[REDACTED]", "author": "Ada"}
+
+    # Benign assignments with non-secret names remain untouched.
+    benign_assignments = (
+        'input_tokens=120 output_tokens=15 max_tokens=4096 token_count=42 '
+        'author="Ada" auth_mode="none" authenticated=true password_policy=strict'
+    )
+    assert redact_text(benign_assignments) == benign_assignments
+
+    # 3. Non-HTTP URL userinfo (including empty-username redis://:pw@host and unterminated tails).
+    pw = "pw_" + "db_" + "s3cr3t"
+    digits_five = "12" + "345"
+    digits_short = "98" + "76"
+    assert redact_text(f"postgresql://admin:{pw}@db.internal:5432/app") == "postgresql://[REDACTED]@db.internal:5432/app"
+    assert redact_text(f"redis://:{pw}@cache.internal:6379/0") == "redis://[REDACTED]@cache.internal:6379/0"
+    assert redact_text(f"mongodb+srv://u:{pw}@cluster0.example.net/db") == "mongodb+srv://[REDACTED]@cluster0.example.net/db"
+    assert redact_text(f"amqps://u:{pw}@broker.internal/vhost") == "amqps://[REDACTED]@broker.internal/vhost"
+    assert redact_text(f"postgresql://admin:{pw}") == "postgresql://[REDACTED]"
+    assert redact_text(f"redis://:{pw}") == "redis://[REDACTED]"
+    assert redact_text(f"redis://:{digits_five}") == "redis://[REDACTED]"
+    assert redact_text(f"postgresql://admin:{digits_short}\u2026") == "postgresql://[REDACTED]"
+    assert redact_text(f"redis://:{digits_short}...") == "redis://[REDACTED]"
+
+    # Benign non-HTTP URLs (host:port, IPv6 literals, mailto) are preserved.
+    for benign_url in (
+        "postgresql://db.internal:5432/app",
+        "postgresql://db.internal:5432",
+        "redis://cache.internal:6379",
+        "redis://[::1]:6379",
+        "postgresql://[2001:db8::1]:5432",
+        "amqps://broker.internal:5671/vhost",
+        "mailto:alice@example.com",
+    ):
+        assert redact_text(benign_url) == benign_url
+
+    # 4. Strictly linear O(n) timing (< 5ms each on 4096-char adversarial inputs).
+    adversarial_inputs = (
+        "a" * 4096,
+        "a-" * 2048,
+        "a_" * 2048,
+        ("a.b+c-d" * 586)[:4096],
+        ("token_" * 683)[:4096],
+        ("DB_PASSWORD='" + r"\a" * 2048)[:4096],
+        ("a://b" * 820)[:4096],
+        ("?" + "a_" * 2048)[:4096],
+    )
+    for adv in adversarial_inputs:
+        t0 = time.perf_counter()
+        redact_text(adv)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert elapsed_ms < 5.0, f"adversarial redaction took {elapsed_ms:.2f}ms (> 5ms)"
+
+
 def test_multi_agent_synthetic_session_ids_no_collision(tmp_path: Path, monkeypatch):
     """Multiple agents sharing one Context Intelligence server and workspace never collide on dream/task/monitor IDs."""
     async def run() -> None:

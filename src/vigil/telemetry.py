@@ -57,22 +57,24 @@ _SAFE_TOKEN_KEYS = frozenset({
 })
 _SECRET_EXACT_KEYS = frozenset({
     "authorization", "proxy_authorization", "auth", "cookie", "set_cookie",
-    "token", "secret", "secret_key", "password", "passwd", "passphrase",
-    "api_key", "apikey", "x_api_key", "access_token", "refresh_token",
-    "id_token", "bearer", "credential", "credentials", "private_key",
-    "client_secret",
+    "token", "secret", "secret_key", "secret_access_key", "password", "passwd",
+    "passphrase", "pwd", "api_key", "apikey", "x_api_key", "access_token",
+    "refresh_token", "id_token", "bearer", "credential", "credentials",
+    "private_key", "client_secret",
 })
 _SECRET_KEY_SUFFIXES = (
-    "_token", "_secret", "_secret_key", "_password", "_passwd", "_passphrase",
-    "_api_key", "_apikey", "_private_key", "_credential", "_credentials",
-    "_authorization", "_auth",
+    "_token", "_secret", "_secret_key", "_secret_access_key", "_password",
+    "_passwd", "_passphrase", "_pwd", "_api_key", "_apikey", "_private_key",
+    "_credential", "_credentials", "_authorization", "_auth",
 )
 
 _CRED_NAMES = (
-    r"x-api-key|api[_-]?key|secret[_-]?key|client[_-]?secret|"
-    r"access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|"
-    r"password|passwd|passphrase|token|secret|auth"
+    r"api[_-]?key|secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|"
+    r"password|passwd|passphrase|pwd|token|secret|credentials?|auth"
 )
+_CRED_KEY_RE = rf"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]*(?:{_CRED_NAMES})"
+_URL_SCHEME_RE = r"(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]*://)"
+
 _SECRET_TEXT_PATTERNS = (
     # PEM private key blocks (complete or truncated)
     (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"), _REDACTED),
@@ -80,16 +82,16 @@ _SECRET_TEXT_PATTERNS = (
     # Authorization / Proxy-Authorization headers and standalone Bearer/Basic tokens
     (re.compile(r"(?i)\b((?:proxy-)?authorization\s*[:=]\s*)(?:bearer|basic|token)\s+\S+"), rf"\1{_REDACTED}"),
     (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}"), rf"\1 {_REDACTED}"),
-    # Embedded URL credentials (https://user:pass@host, or unterminated non-port userinfo)
-    (re.compile(r"(?i)(https?://)([^/\s:@]+:[^/\s@]+)@"), rf"\1{_REDACTED}@"),
-    (re.compile(r"(?i)(https?://)[^/\s:@\[\]]+:(?![0-9]{1,5}\Z)[^/\s@]+\Z"), rf"\1{_REDACTED}"),
-    # Query-string secrets (?token=..., &access_token=..., &api_key=..., etc.)
-    (re.compile(rf"(?i)([?&](?:{_CRED_NAMES})=)[^&\s#\"']+"), rf"\1{_REDACTED}"),
+    # Embedded URL credentials (scheme://user:pass@host, scheme://:pass@host, or unterminated non-port userinfo)
+    (re.compile(rf"{_URL_SCHEME_RE}([^/\s:@]*:[^/\s@]+)@"), rf"\1{_REDACTED}@"),
+    (re.compile(rf"{_URL_SCHEME_RE}(?:[^/\s:@\[\]]+:(?![0-9]{{1,5}}\Z)|:)[^/\s@]+\Z"), rf"\1{_REDACTED}"),
+    # Query-string secrets (?token=..., &github_token=..., &openai_api_key=..., etc.)
+    (re.compile(rf"(?i)([?&][A-Za-z0-9_-]*(?:{_CRED_NAMES})=)[^&\s#\"']+"), rf"\1{_REDACTED}"),
     # Quoted credential assignments (terminated or unterminated to end-of-text; linear O(n))
-    (re.compile(rf"(?i)\b((?:{_CRED_NAMES})['\"]?\s*[:=]\s*)(['\"])(?:\\[\s\S]|(?!\2)[^\\])*\2"), rf"\1\2{_REDACTED}\2"),
-    (re.compile(rf"(?i)\b((?:{_CRED_NAMES})['\"]?\s*[:=]\s*)(['\"])(?:\\[\s\S]|(?!\2)[^\\])*\\?\Z"), rf"\1\2{_REDACTED}"),
-    # Unquoted credential assignments (password=..., api_key: ..., token=...)
-    (re.compile(rf"(?i)\b((?:{_CRED_NAMES})['\"]?\s*[:=]\s*)(?!\[REDACTED\])[^\s,;\"'&]+"), rf"\1{_REDACTED}"),
+    (re.compile(rf"(?i)({_CRED_KEY_RE}['\"]?\s*[:=]\s*)(['\"])(?:\\[\s\S]|(?!\2)[^\\])*\2"), rf"\1\2{_REDACTED}\2"),
+    (re.compile(rf"(?i)({_CRED_KEY_RE}['\"]?\s*[:=]\s*)(['\"])(?:\\[\s\S]|(?!\2)[^\\])*\\?\Z"), rf"\1\2{_REDACTED}"),
+    # Unquoted credential assignments (DB_PASSWORD=..., api_key: ..., sessionToken=...)
+    (re.compile(rf"(?i)({_CRED_KEY_RE}['\"]?\s*[:=]\s*)(?!\[REDACTED\])[^\s,;\"'&]+"), rf"\1{_REDACTED}"),
     # JWTs (header.payload.signature)
     (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"), _REDACTED),
     # Provider/platform tokens with strict delimiters (no false positives on ordinary words)
@@ -99,13 +101,11 @@ _SECRET_TEXT_PATTERNS = (
     (re.compile(r"\b(?:xox[aboprs]-|xoxe[-.]|xapp-)[A-Za-z0-9._-]{10,}\b"), _REDACTED),
     (re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"), _REDACTED),
     (re.compile(r"\bAIza[A-Za-z0-9_-]{20,}\b"), _REDACTED),
-    # Upstream-clipped (ellipsis-terminated) known token prefixes
-    (re.compile(r"\b(?:eyJ|sk-|gh[opusr]_|github_pat_|xox[aboprs]-|xoxe[-.]|xapp-|AKIA|AIza)[A-Za-z0-9._-]*\u2026\Z"), _REDACTED + "\u2026"),
 )
 
-# Constructs severed by the input cap: no closing delimiter is coming, so redact to end of text.
+# Constructs severed by the input cap or upstream ellipsis clip: redact to end of text.
 _TRUNCATED_TAIL_PATTERNS = (
-    (re.compile(r"(?i)(https?://)[^/\s:@\[\]]+:[^/\s@]*\Z"), rf"\1{_REDACTED}"),
+    (re.compile(rf"{_URL_SCHEME_RE}[^/\s:@\[\]]*:[^/\s@]*\Z"), rf"\1{_REDACTED}"),
     (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+\Z"), rf"\1 {_REDACTED}"),
     (re.compile(r"\b(?:eyJ|sk-|gh[opusr]_|github_pat_|xox[aboprs]-|xoxe[-.]|xapp-|AKIA|ASIA|AIza)[A-Za-z0-9._-]*\Z"), _REDACTED),
 )
@@ -170,6 +170,13 @@ def _redact_extra_secrets(text: str, out: str, extra_secrets: tuple[str, ...], *
     return out
 
 
+def _apply_truncated_tail_patterns(text: str) -> str:
+    out = text
+    for pattern, repl in _TRUNCATED_TAIL_PATTERNS:
+        out = pattern.sub(repl, out)
+    return out
+
+
 def redact_text(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
     """Scrub credentials, auth headers, and embedded URL secrets from text."""
     truncated = len(text) > _MAX_REDACT_INPUT_CHARS
@@ -178,8 +185,10 @@ def redact_text(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
     for pattern, repl in _SECRET_TEXT_PATTERNS:
         out = pattern.sub(repl, out)
     if truncated:
-        for pattern, repl in _TRUNCATED_TAIL_PATTERNS:
-            out = pattern.sub(repl, out)
+        out = _apply_truncated_tail_patterns(out)
+    ellipsis = "\u2026" if out.endswith("\u2026") else ("..." if out.endswith("...") else "")
+    if ellipsis:
+        out = _apply_truncated_tail_patterns(out[: -len(ellipsis)]) + ellipsis
     if len(out) > _MAX_STRING_CHARS:
         return out[:_MAX_STRING_CHARS] + "..."
     return out + "..." if truncated else out
