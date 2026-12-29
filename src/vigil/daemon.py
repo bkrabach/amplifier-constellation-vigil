@@ -35,6 +35,7 @@ from .monitors import Monitors
 from .oscompat import IS_WINDOWS, FileLock, chmod_private, endpoint_path, write_endpoint
 from .outbox import Outbox
 from .store import Store, now
+from .telemetry import ContextIntelligenceForwarder
 
 log = logging.getLogger("vigil")
 
@@ -48,7 +49,8 @@ class Daemon:
         reread = self.memory.reread_game_rows()
         if reread:
             log.info("read again %d game turn(s) that an earlier reader had filed as direct sessions", reread)
-        self.decider = Decider(config, self.store)
+        self.telemetry = ContextIntelligenceForwarder.from_config(config)
+        self.decider = Decider(config, self.store, telemetry=self.telemetry)
         self.mind = Mind(self)
         Outbox(config, self.store)  # validate attention_budget at startup
         self.monitors = Monitors(self)
@@ -173,6 +175,7 @@ class Daemon:
             "last_dream": store.meta_get("last_dream"),
             "wake_refusals": self._wake_refusals(),
             "overdue": self._overdue(),
+            "telemetry": self.telemetry.snapshot(),
         })
 
     def _overdue(self) -> list[dict[str, Any]]:
@@ -332,6 +335,7 @@ class Daemon:
 
         loop = asyncio.get_running_loop()
         self._install_signal_handlers(loop)
+        self.telemetry.start()
         scheduler = asyncio.create_task(self._scheduler())
         monitor_loop = asyncio.create_task(self._monitor_loop())
         log.info("vigil %s awake for %s: socket %s, mind %s, runtime %s (%s)", __version__, self.config.agent_name, listen_desc,
@@ -360,6 +364,7 @@ class Daemon:
                 await link.close()
             await self.mind.close()
             await self.decider.close()
+            await self.telemetry.close()
             await runner.cleanup()
             for stale in (cleanup_path, endpoint_path(self.config.home)):
                 try:

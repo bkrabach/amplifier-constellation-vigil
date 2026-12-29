@@ -207,7 +207,7 @@ systemctl --user restart vigil-polaris
 
 ### Decision backends
 
-Add any number to `vigil.toml`; they are tried in order, and Vigil falls back to plain rules if none answers.
+Add any number to `vigil.toml`; they are tried in order, and Vigil falls back to plain rules if none answers. Vigil uses the portable [`amplifier-lib-decisions`](https://github.com/microsoft/amplifier-lib-decisions) contract (`DecisionRequest` / `DecisionResult` and redacted `decision:request` / `decision:response` events), with a built-in fallback when the optional package is not installed (`pip install 'amplifier-constellation-vigil[decisions]'`).
 
 ```toml
 [[decisions.backends]]
@@ -223,6 +223,22 @@ provider = "openai_decisions"      # the OpenAI Decisions API
 endpoint = "https://api.openai.com/v1/decisions"
 model = "gpt-6-luna"
 secret = "openai-key"
+```
+
+### Context Intelligence telemetry
+
+Disabled by default. When enabled, Vigil forwards redacted, non-blocking lifecycle events (`vigil:turn_completed`, `vigil:decision`, `vigil:monitor_tick`, `vigil:handoff`, `decision:request`, `decision:response`) to a Context Intelligence server's `POST /events` endpoint. Delivery is memory-bounded and strictly fail-open: an unreachable or failing endpoint never blocks or fails a turn, and raw conversation content is omitted unless `include_content = true`.
+
+```toml
+[telemetry.context_intelligence]
+enabled = true
+endpoint = "http://127.0.0.1:8000"
+token_env = "CONTEXT_INTELLIGENCE_API_KEY"   # or token_file / secret (under secrets/)
+source_name = "vigil-polaris"
+batch_size = 16
+flush_interval_seconds = 2.0
+timeout_seconds = 3.0
+include_content = false
 ```
 
 ### Other runtimes

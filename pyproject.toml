@@ -11,6 +11,11 @@ dependencies = [
   "tzdata>=2024.1; sys_platform == 'win32'",
 ]
 
+[project.optional-dependencies]
+decisions = [
+  "amplifier-lib-decisions @ git+https://github.com/microsoft/amplifier-lib-decisions@main",
+]
+
 [project.scripts]
 vigil = "vigil.cli:main"
 
@@ -20,6 +25,9 @@ dev = ["pytest>=8", "ruff>=0.6"]
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[tool.hatch.metadata]
+allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/vigil"]

@@ -62,6 +62,22 @@ class DecisionBackend:
     auth: str = "bearer"  # "bearer" | "api-key" | "none"
     secret: str = ""
     timeout_seconds: float = 4.0
+    checkpoint: str | None = None
+
+
+@dataclass
+class ContextIntelligenceTelemetryConfig:
+    enabled: bool = False
+    endpoint: str = ""
+    token_env: str = ""
+    token_file: str = ""
+    secret: str = ""
+    source_name: str = ""
+    batch_size: int = 16
+    flush_interval_seconds: float = 2.0
+    timeout_seconds: float = 3.0
+    max_queue_size: int = 256
+    include_content: bool = False
 
 
 class Config:
@@ -196,6 +212,8 @@ class Config:
     def decision_backends(self) -> list[DecisionBackend]:
         out = []
         for table in self.get("decisions.backends", []) or []:
+            raw_checkpoint = table.get("checkpoint")
+            checkpoint = str(raw_checkpoint).strip() if isinstance(raw_checkpoint, str) and raw_checkpoint.strip() else None
             out.append(
                 DecisionBackend(
                     name=table["name"],
@@ -205,9 +223,48 @@ class Config:
                     auth=table.get("auth", "bearer"),
                     secret=table.get("secret", ""),
                     timeout_seconds=float(table.get("timeout_seconds", 4.0)),
+                    checkpoint=checkpoint,
                 )
             )
         return out
+
+    # ---- telemetry -----------------------------------------------------------------
+    def context_intelligence_telemetry(self) -> ContextIntelligenceTelemetryConfig:
+        table = self.get("telemetry.context_intelligence")
+        if not isinstance(table, dict):
+            return ContextIntelligenceTelemetryConfig()
+
+        def _int(key: str, default: int, minimum: int) -> int:
+            raw = table.get(key, default)
+            if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                return default
+            return max(minimum, int(raw))
+
+        def _float(key: str, default: float, minimum: float) -> float:
+            raw = table.get(key, default)
+            if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                return default
+            return max(minimum, float(raw))
+
+        raw_token_file = str(table.get("token_file") or "").strip()
+        token_file = self.expand(raw_token_file) if raw_token_file else ""
+        raw_source = str(table.get("source_name") or "").strip()
+        if not raw_source:
+            slug = re.sub(r"[^a-z0-9_-]+", "-", self.agent_name.lower()).strip("-_") or "agent"
+            raw_source = f"vigil-{slug}"
+        return ContextIntelligenceTelemetryConfig(
+            enabled=table.get("enabled") is True,
+            endpoint=str(table.get("endpoint") or "").strip(),
+            token_env=str(table.get("token_env") or "").strip(),
+            token_file=token_file,
+            secret=str(table.get("secret") or "").strip(),
+            source_name=raw_source,
+            batch_size=_int("batch_size", 16, 1),
+            flush_interval_seconds=_float("flush_interval_seconds", 2.0, 0.05),
+            timeout_seconds=_float("timeout_seconds", 3.0, 0.1),
+            max_queue_size=_int("max_queue_size", 256, 1),
+            include_content=table.get("include_content") is True,
+        )
 
     # ---- mind ----------------------------------------------------------------------
     def mind(self, key: str, default: Any) -> Any:
