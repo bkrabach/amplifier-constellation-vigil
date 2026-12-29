@@ -80,12 +80,14 @@ _SECRET_TEXT_PATTERNS = (
     # Authorization / Proxy-Authorization headers and standalone Bearer/Basic tokens
     (re.compile(r"(?i)\b((?:proxy-)?authorization\s*[:=]\s*)(?:bearer|basic|token)\s+\S+"), rf"\1{_REDACTED}"),
     (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}"), rf"\1 {_REDACTED}"),
-    # Embedded URL credentials (https://user:pass@host)
+    # Embedded URL credentials (https://user:pass@host, or unterminated non-port userinfo)
     (re.compile(r"(?i)(https?://)([^/\s:@]+:[^/\s@]+)@"), rf"\1{_REDACTED}@"),
+    (re.compile(r"(?i)(https?://)[^/\s:@\[\]]+:(?![0-9]{1,5}\Z)[^/\s@]+\Z"), rf"\1{_REDACTED}"),
     # Query-string secrets (?token=..., &access_token=..., &api_key=..., etc.)
     (re.compile(rf"(?i)([?&](?:{_CRED_NAMES})=)[^&\s#\"']+"), rf"\1{_REDACTED}"),
-    # Quoted credential assignments (password="...", secret_key='...', "accessToken": "...")
-    (re.compile(rf"(?i)\b((?:{_CRED_NAMES})['\"]?\s*[:=]\s*)(['\"])(?:\\.|(?!\2)[^\\])*\2"), rf"\1\2{_REDACTED}\2"),
+    # Quoted credential assignments (terminated or unterminated to end-of-text; linear O(n))
+    (re.compile(rf"(?i)\b((?:{_CRED_NAMES})['\"]?\s*[:=]\s*)(['\"])(?:\\[\s\S]|(?!\2)[^\\])*\2"), rf"\1\2{_REDACTED}\2"),
+    (re.compile(rf"(?i)\b((?:{_CRED_NAMES})['\"]?\s*[:=]\s*)(['\"])(?:\\[\s\S]|(?!\2)[^\\])*\\?\Z"), rf"\1\2{_REDACTED}"),
     # Unquoted credential assignments (password=..., api_key: ..., token=...)
     (re.compile(rf"(?i)\b((?:{_CRED_NAMES})['\"]?\s*[:=]\s*)(?!\[REDACTED\])[^\s,;\"'&]+"), rf"\1{_REDACTED}"),
     # JWTs (header.payload.signature)
@@ -97,6 +99,15 @@ _SECRET_TEXT_PATTERNS = (
     (re.compile(r"\b(?:xox[aboprs]-|xoxe[-.]|xapp-)[A-Za-z0-9._-]{10,}\b"), _REDACTED),
     (re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"), _REDACTED),
     (re.compile(r"\bAIza[A-Za-z0-9_-]{20,}\b"), _REDACTED),
+    # Upstream-clipped (ellipsis-terminated) known token prefixes
+    (re.compile(r"\b(?:eyJ|sk-|gh[opusr]_|github_pat_|xox[aboprs]-|xoxe[-.]|xapp-|AKIA|AIza)[A-Za-z0-9._-]*\u2026\Z"), _REDACTED + "\u2026"),
+)
+
+# Constructs severed by the input cap: no closing delimiter is coming, so redact to end of text.
+_TRUNCATED_TAIL_PATTERNS = (
+    (re.compile(r"(?i)(https?://)[^/\s:@\[\]]+:[^/\s@]*\Z"), rf"\1{_REDACTED}"),
+    (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+\Z"), rf"\1 {_REDACTED}"),
+    (re.compile(r"\b(?:eyJ|sk-|gh[opusr]_|github_pat_|xox[aboprs]-|xoxe[-.]|xapp-|AKIA|ASIA|AIza)[A-Za-z0-9._-]*\Z"), _REDACTED),
 )
 
 
@@ -112,15 +123,63 @@ def _is_secret_key(key: str) -> bool:
     return norm in _SECRET_EXACT_KEYS or norm.endswith(_SECRET_KEY_SUFFIXES)
 
 
+def _find_truncated_secret_prefix(buf: str, secret: str, end: int | None = None) -> int:
+    """Return the earliest index where `buf[:end]` ends with a >=6-char strict prefix of `secret`, or -1."""
+    limit = len(buf) if end is None else end
+    if limit < 6 or len(secret) < 6:
+        return -1
+    head = secret[:6]
+    pos = buf.find(head, max(0, limit - len(secret) + 1), limit)
+    while pos != -1:
+        if secret.startswith(buf[pos:limit]):
+            return pos
+        pos = buf.find(head, pos + 1, limit)
+    return -1
+
+
+def _redact_extra_secrets(text: str, out: str, extra_secrets: tuple[str, ...], *, truncated: bool) -> str:
+    if not extra_secrets:
+        return out
+    if truncated:
+        cut_at = _MAX_REDACT_INPUT_CHARS
+        for secret in extra_secrets:
+            if not secret or len(secret) < 6:
+                continue
+            w0 = max(0, _MAX_REDACT_INPUT_CHARS - len(secret) + 1)
+            w1 = _MAX_REDACT_INPUT_CHARS + len(secret) - 1
+            idx = text.find(secret, w0, w1)
+            if idx != -1:
+                cut_at = min(cut_at, idx)
+            elif len(text) < w1:
+                prefix_idx = _find_truncated_secret_prefix(text, secret, _MAX_REDACT_INPUT_CHARS)
+                if prefix_idx != -1:
+                    cut_at = min(cut_at, prefix_idx)
+        if cut_at < _MAX_REDACT_INPUT_CHARS:
+            out = out[:cut_at] + _REDACTED
+    for secret in extra_secrets:
+        if not secret or len(secret) < 6:
+            continue
+        if secret in out:
+            out = out.replace(secret, _REDACTED)
+        ellipsis = "\u2026" if out.endswith("\u2026") else ("..." if out.endswith("...") else "")
+        if ellipsis:
+            prefix_limit = len(out) - len(ellipsis)
+            prefix_idx = _find_truncated_secret_prefix(out, secret, prefix_limit)
+            if prefix_idx != -1:
+                out = out[:prefix_idx] + _REDACTED + ellipsis
+    return out
+
+
 def redact_text(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
     """Scrub credentials, auth headers, and embedded URL secrets from text."""
     truncated = len(text) > _MAX_REDACT_INPUT_CHARS
     out = text[:_MAX_REDACT_INPUT_CHARS] if truncated else text
-    for secret in extra_secrets:
-        if secret and len(secret) >= 6 and secret in out:
-            out = out.replace(secret, _REDACTED)
+    out = _redact_extra_secrets(text, out, extra_secrets, truncated=truncated)
     for pattern, repl in _SECRET_TEXT_PATTERNS:
         out = pattern.sub(repl, out)
+    if truncated:
+        for pattern, repl in _TRUNCATED_TAIL_PATTERNS:
+            out = pattern.sub(repl, out)
     if len(out) > _MAX_STRING_CHARS:
         return out[:_MAX_STRING_CHARS] + "..."
     return out + "..." if truncated else out

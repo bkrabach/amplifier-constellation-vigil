@@ -869,13 +869,20 @@ def test_telemetry_secret_redaction_no_false_positives_and_comprehensive_coverag
 
 
 def test_telemetry_redact_text_redos_regression_and_quoted_escapes():
-    """Adversarial unterminated quoted strings and 128 KB repeated PEM headers stay linear and fast."""
+    """Adversarial unterminated quoted strings and 128 KB repeated PEM headers stay linear, fast, and redacted."""
     adversarial_quoted = "token='" + r"\a" * 40
     t0 = time.monotonic()
     res_quoted = redact_text(adversarial_quoted)
     elapsed_quoted = time.monotonic() - t0
     assert elapsed_quoted < 0.1
-    assert res_quoted == adversarial_quoted
+    assert res_quoted == "token='[REDACTED]"
+
+    # Unterminated escape-heavy input even longer than the 4096 cap remains O(n) and redacts cleanly.
+    long_adversarial_quoted = "token='" + r"\a" * 5000
+    t_long = time.monotonic()
+    res_long_quoted = redact_text(long_adversarial_quoted)
+    assert (time.monotonic() - t_long) < 0.1
+    assert res_long_quoted == "token='[REDACTED]..."
 
     pem_header = "-----BEGIN " + "RSA PRIVATE KEY-----\n"
     adversarial_pem = pem_header * ((128 * 1024) // len(pem_header) + 1)
@@ -890,6 +897,80 @@ def test_telemetry_redact_text_redos_regression_and_quoted_escapes():
     normal = r"""password="my \"quoted\" secret" token='can\'t-leak' api_key="plain-val" """
     redacted = redact_text(normal)
     assert redacted == """password="[REDACTED]" token='[REDACTED]' api_key="[REDACTED]" """
+
+
+def test_telemetry_redact_text_truncation_boundary_zero_leak_and_no_false_positives():
+    """Secrets crossing the 4096-char cut or upstream clip() leak 0 chars even after earlier redactions shrink the prefix."""
+    from vigil.memory import clip
+    from vigil.telemetry import _MAX_REDACT_INPUT_CHARS
+
+    secret = "S3cr3tValue-" + "ZXCVBNM-" + "0123456789-" + "hunter2"
+    pem_prefix = (
+        "-----BEGIN " + "RSA PRIVATE KEY-----\n"
+        + ("QUJD" * 16 + "\n") * 48
+        + "-----END " + "RSA PRIVATE KEY-----\n"
+    )
+    jwt_prefix = ("eyJ" + "a" * 700 + ".eyJ" + "b" * 900 + "." + "c" * 340 + " ") * 2
+
+    def build_boundary_text(prefix: str, tail: str, secret_marker: str, cut_inside: int) -> str:
+        kept_tail = tail.index(secret_marker) + len(secret_marker) - cut_inside
+        pad_len = _MAX_REDACT_INPUT_CHARS - len(prefix) - kept_tail
+        assert pad_len >= 0
+        return prefix + ("x " * (pad_len // 2)) + (" " * (pad_len % 2)) + tail + " trailing text"
+
+    cases = [
+        ("quoted_password_before_close", f'password="{secret}"', secret, 0, ()),
+        ("json_client_secret_before_close", f'"client_secret": "{secret}"', secret, 0, ()),
+        ("quoted_token_mid_secret", f"token='{secret}'", secret, 10, ()),
+        ("quoted_escaped_backslash_cut", f"token='{secret}\\\\'", f"{secret}\\", 0, ()),
+        ("url_userinfo_before_at", f"https://deploy:{secret}@host.example/x", secret, 0, ()),
+        ("url_userinfo_all_digits", "https://deploy:987654321@host.example/x", "987654321", 5, ()),
+        ("extra_secret_mid_straddle", f"note {secret} end", secret, 4, (secret,)),
+        ("extra_secret_single_char_straddle", f"note {secret} end", secret, len(secret) - 1, (secret,)),
+        ("bearer_short_prefix", f"Bearer {secret}", secret, len(secret) - 4, ()),
+        ("basic_short_prefix", f"Basic {secret}", secret, len(secret) - 4, ()),
+        ("jwt_prefix", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.sig", "eyJhbGciOiJIUzI1NiJ9", 8, ()),
+        ("sk_prefix", "sk-" + "proj-" + "AbCdEfGhIjKlMnOpQr", "sk-" + "proj-" + "AbCdEfGhIjKlMnOpQr", 14, ()),
+        ("ghp_prefix", "gh" + "p_" + "A1b2C3d4E5f6G7h8I9j0", "gh" + "p_" + "A1b2C3d4E5f6G7h8I9j0", 14, ()),
+    ]
+
+    for prefix in (pem_prefix, jwt_prefix, ""):
+        for _label, tail, marker, cut_inside, extra in cases:
+            raw = build_boundary_text(prefix, tail, marker, cut_inside)
+            out = redact_text(raw, extra_secrets=extra)
+            kept_secret = marker[: len(marker) - cut_inside]
+            assert kept_secret not in out
+            # For secrets > 4 chars kept, verify not even a 4-char prefix survived in the output.
+            if len(kept_secret) >= 4:
+                assert kept_secret[:4] not in out
+            # Verify single-char extra_secret straddle leaked 0 characters after "note ".
+            if extra and cut_inside == len(secret) - 1 and prefix:
+                assert out.endswith("note [REDACTED]...")
+
+    # Upstream memory.clip() (500-char cap with ellipsis) also redacts incomplete quoted/URL/token/extra_secrets tails.
+    for tail, extra in (
+        (f'password="{secret} and more words"', ()),
+        (f"https://deploy:{secret}xxxxxxxx@host/x", ()),
+        (f"note {secret}xxxxxxxx", (secret,)),
+        ("token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.sig", ()),
+    ):
+        marker = secret if secret in tail else "eyJhbGciOiJIUzI1NiJ9"
+        pad = 499 - tail.index(marker) - len(marker)
+        clipped = clip(("word " * 200)[: pad - 1].rstrip().ljust(pad - 1, "z") + " " + tail, 500)
+        redacted_clipped = redact_text(clipped, extra_secrets=extra)
+        assert marker not in redacted_clipped
+        assert marker[:6] not in redacted_clipped
+
+    # Zero false positives on benign URLs with ports, IPv6 literals, and ordinary English words.
+    for benign in (
+        "connect to http://127.0.0.1:8000",
+        "endpoint https://ci.example.com:8443",
+        "ipv6 http://[::1]:8000",
+        "This is basic math",
+        "traveling to ASIA",
+        "standard bearer of good news",
+    ):
+        assert redact_text(benign) == benign
 
 
 def test_multi_agent_synthetic_session_ids_no_collision(tmp_path: Path, monkeypatch):
