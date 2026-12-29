@@ -9,7 +9,7 @@ is really finished.
 
 Unifies onto the `amplifier-lib-decisions` portable contract (`DecisionRequest`,
 `DecisionResult`, `Answer`, redacted `decision:request` / `decision:response`
-lifecycle events, and `SystemOneBackend` when `amplifier-lib-decisions` is installed),
+lifecycle hooks, and `SystemOneBackend` when `amplifier-lib-decisions` is installed),
 with a contract-identical lightweight built-in fallback when the optional package is
 not installed.
 
@@ -26,6 +26,7 @@ answers in time, and no answer here ever grants a permission.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import inspect
 import json
 import math
@@ -57,7 +58,6 @@ _MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 if HAS_LIB_DECISIONS:
     ContractQuestion = _lib_contracts.Question
     ContractAnswer = _lib_contracts.Answer
-    Capabilities = _lib_contracts.Capabilities
     DecisionRequest = _lib_contracts.DecisionRequest
     DecisionResult = _lib_contracts.DecisionResult
     DecisionFailure = _lib_runtime.DecisionFailure
@@ -70,17 +70,6 @@ else:
         instructions: str
         choices: dict[str, str] = field(default_factory=dict)
         levels: tuple[str, ...] = ()
-
-    @dataclass(frozen=True)
-    class Capabilities:  # type: ignore[no-redef]
-        kinds: frozenset[str] = frozenset({"predicate", "choice", "score"})
-        images: bool = False
-        max_questions: int = 200
-        max_choices: int = 255
-        max_levels: int = 10
-        max_text_bytes: int = 65_536
-        max_images: int = 8
-        confidence_semantics: str = "provider-specific; not calibrated across backends"
 
     @dataclass(frozen=True)
     class DecisionRequest:  # type: ignore[no-redef]
@@ -163,14 +152,25 @@ class Answer:
 
     @property
     def confidence(self) -> float:
-        """Probability mass behind the reported answer."""
-        if self.reported_confidence is not None:
-            return float(self.reported_confidence)
+        """Probability mass behind the reported answer.
+
+        For choices, prefers `probabilities[value]` (preserving calibrated probability
+        mass semantics) and falls back to `reported_confidence` only when probability
+        mass is absent.
+        """
+        if self.refused or self.status != "answered":
+            return 0.0
         if self.kind == "predicate":
             p = float(self.value or 0.0)
             return max(p, 1.0 - p)
-        if self.kind == "choice" and self.probabilities and self.value in self.probabilities:
-            return float(self.probabilities[self.value])
+        if self.kind == "choice":
+            if self.probabilities and self.value in self.probabilities:
+                return float(self.probabilities[self.value])
+            if self.reported_confidence is not None:
+                return float(self.reported_confidence)
+            return 0.0
+        if self.reported_confidence is not None:
+            return float(self.reported_confidence)
         return 0.0
 
 
@@ -182,17 +182,31 @@ def choice(name: str, instructions: str, choices: dict[str, str]) -> Question:
     return Question(name, "choice", instructions, choices=choices)
 
 
-def score(name: str, instructions: str, levels: list[str]) -> Question:
-    return Question(name, "score", instructions, levels=levels)
-
-
 def _probability(value: Any) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
         raise ValueError("probability invalid")
     p = float(value)
     if not math.isfinite(p) or not 0.0 <= p <= 1.0:
         raise ValueError("probability out of range")
     return p
+
+
+def _optional_probability(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        return _probability(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _finite_number(value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise ValueError("number invalid")
+    n = float(value)
+    if not math.isfinite(n):
+        raise ValueError("number non-finite")
+    return n
 
 
 def _extract_usage(payload: Any) -> dict[str, int]:
@@ -227,30 +241,118 @@ def _wire(backend: DecisionBackend, state: Any, questions: list[Question]) -> di
     return {"model": backend.model, "state": state, "questions": named}
 
 
-def _compat_system_one_payload(questions: tuple[ContractQuestion, ...], payload: Any) -> Any:
-    """Preserve strict SystemOne validation while filling omitted `confidence` on choice/score rows."""
+def _coerce_probabilities_map(raw: Any) -> tuple[Any, bool]:
+    """Coerce legacy list-shaped or numeric-string probabilities into float dicts."""
+    if isinstance(raw, list):
+        coerced: dict[str, float] = {}
+        for item in raw:
+            if not isinstance(item, dict) or "value" not in item or "probability" not in item:
+                return raw, False
+            try:
+                coerced[str(item["value"])] = _probability(item["probability"])
+            except (TypeError, ValueError):
+                return raw, False
+        return coerced, True
+    if isinstance(raw, dict):
+        changed = False
+        coerced_dict: dict[str, Any] = {}
+        for key, val in raw.items():
+            if isinstance(val, str):
+                try:
+                    coerced_dict[str(key)] = _probability(val)
+                    changed = True
+                except (TypeError, ValueError):
+                    coerced_dict[str(key)] = val
+            else:
+                coerced_dict[str(key)] = val
+        return (coerced_dict, True) if changed else (raw, False)
+    return raw, False
+
+
+def _normalize_system_one_payload(
+    questions: tuple[ContractQuestion, ...], payload: Any,
+) -> tuple[Any, set[str]]:
+    """Normalize legacy-shaped SystemOne response rows for strict codec parity.
+
+    Handles:
+    - Omitted `type` on legacy rows that contain the expected value key (`noul`/`choice`/`score`).
+    - Numeric-string probabilities, `noul`, `score`, and `confidence`.
+    - List-shaped `probabilities` (`[{"value": ..., "probability": ...}]`).
+    - Absent, malformed, or out-of-range `confidence` (treated as absent rather than invalid,
+      filling a temporary float for `SystemOneCodec` and recording the name in `synthesized` so
+      `ContractAnswer.confidence` is restored to `None`).
+    """
     if not isinstance(payload, dict) or not isinstance(payload.get("answers"), dict):
-        return payload
+        return payload, set()
     q_map = {q.name: q for q in questions}
     answers = dict(payload["answers"])
+    synthesized: set[str] = set()
     changed = False
     for name, row in list(answers.items()):
         q = q_map.get(name)
-        if not q or q.kind not in ("choice", "score") or not isinstance(row, dict):
+        if not q or not isinstance(row, dict) or row.get("type") == "refusal":
             continue
-        if row.get("type") == "refusal" or "confidence" in row:
-            continue
-        probs = row.get("probabilities")
-        if not isinstance(probs, dict) or not probs:
-            continue
-        chosen = row.get("choice")
-        candidate = probs.get(chosen) if q.kind == "choice" and isinstance(chosen, str) else max(
-            (v for v in probs.values() if isinstance(v, (int, float)) and not isinstance(v, bool)), default=None,
-        )
-        if isinstance(candidate, (int, float)) and not isinstance(candidate, bool) and math.isfinite(candidate):
-            answers[name] = {**row, "confidence": float(candidate)}
+        new_row = dict(row)
+        row_changed = False
+        expected = "noul" if q.kind == "predicate" else q.kind
+        if new_row.get("type") is None and expected in new_row:
+            new_row["type"] = expected
+            row_changed = True
+        if q.kind == "predicate":
+            if isinstance(new_row.get("noul"), str):
+                try:
+                    new_row["noul"] = _probability(new_row["noul"])
+                    row_changed = True
+                except (TypeError, ValueError):
+                    pass
+        elif q.kind in ("choice", "score"):
+            probs, probs_changed = _coerce_probabilities_map(new_row.get("probabilities"))
+            if probs_changed:
+                new_row["probabilities"] = probs
+                row_changed = True
+            if q.kind == "score" and isinstance(new_row.get("score"), str):
+                try:
+                    new_row["score"] = _finite_number(new_row["score"])
+                    row_changed = True
+                except (TypeError, ValueError):
+                    pass
+            raw_conf = new_row.get("confidence")
+            valid_conf = _optional_probability(raw_conf)
+            if valid_conf is not None:
+                if type(raw_conf) is not float or raw_conf != valid_conf:
+                    new_row["confidence"] = valid_conf
+                    row_changed = True
+            else:
+                fallback_conf = 0.0
+                if isinstance(probs, dict) and probs:
+                    chosen = new_row.get("choice")
+                    cand = probs.get(chosen) if q.kind == "choice" and isinstance(chosen, str) else max(
+                        (v for v in probs.values() if isinstance(v, (int, float)) and not isinstance(v, bool)),
+                        default=None,
+                    )
+                    if (parsed_cand := _optional_probability(cand)) is not None:
+                        fallback_conf = parsed_cand
+                new_row["confidence"] = fallback_conf
+                synthesized.add(name)
+                row_changed = True
+        if row_changed:
+            answers[name] = new_row
             changed = True
-    return {**payload, "answers": answers} if changed else payload
+    return ({**payload, "answers": answers} if changed else payload), synthesized
+
+
+def _strip_synthesized_confidence(result: DecisionResult, synthesized: set[str]) -> DecisionResult:
+    if not synthesized:
+        return result
+    updated: dict[str, ContractAnswer] = {}
+    changed = False
+    for name, ans in result.answers.items():
+        if name in synthesized and ans.status == "answered" and ans.confidence is not None:
+            updated[name] = dataclasses.replace(ans, confidence=None)
+            changed = True
+        else:
+            updated[name] = ans
+    return dataclasses.replace(result, answers=updated) if changed else result
 
 
 def _parse_probabilities(raw: Any) -> dict[str, float]:
@@ -266,25 +368,48 @@ def _parse_single_answer(provider: str, q: ContractQuestion, row: Any) -> Contra
         raise ValueError(f"answer for {q.name} missing")
     if row.get("type") == "refusal":
         return ContractAnswer(q.name, q.kind, "refused", reason="provider_refusal")
+    if provider != "openai_decisions":
+        expected = "noul" if q.kind == "predicate" else q.kind
+        if row.get("type") != expected:
+            raise ValueError("answer_type")
+        if q.kind == "predicate":
+            return ContractAnswer(q.name, "predicate", "answered", _probability(row["noul"]))
+        raw_probs = row.get("probabilities")
+        if not isinstance(raw_probs, dict):
+            raise ValueError("probability_shape")
+        probs = {str(k): _probability(v) for k, v in raw_probs.items()}
+        keys = set(q.choices) if q.kind == "choice" else {str(i) for i in range(len(q.levels))}
+        if set(probs) != keys or abs(sum(probs.values()) - 1.0) > 0.001:
+            raise ValueError("probability_distribution")
+        conf = _optional_probability(row.get("confidence"))
+        if q.kind == "choice":
+            chosen = row.get("choice")
+            if not isinstance(chosen, str) or chosen not in keys or probs[chosen] < max(probs.values()) - 1e-6:
+                raise ValueError(f"{q.name}: invalid choice")
+            return ContractAnswer(q.name, "choice", "answered", chosen, probs, conf)
+        val = _finite_number(row["score"])
+        if not 0.0 <= val <= len(q.levels) - 1 or abs(val - sum(int(k) * p for k, p in probs.items())) > 0.001:
+            raise ValueError(f"{q.name}: inconsistent score")
+        return ContractAnswer(q.name, "score", "answered", val, probs, conf)
     if q.kind == "predicate":
-        key = "probability" if provider == "openai_decisions" else "noul"
-        return ContractAnswer(q.name, "predicate", "answered", _probability(row[key]))
+        return ContractAnswer(q.name, "predicate", "answered", _probability(row["probability"]))
     probs = _parse_probabilities(row.get("probabilities"))
-    conf = _probability(row["confidence"]) if row.get("confidence") is not None else None
+    conf = _optional_probability(row.get("confidence"))
     if q.kind == "choice":
         chosen = row.get("choice")
         if not isinstance(chosen, str) or chosen not in q.choices:
             raise ValueError(f"{q.name}: unknown option")
-        return ContractAnswer(q.name, "choice", "answered", chosen, probs, probs.get(chosen) if conf is None else conf)
-    raw_score = row["score"]
-    if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)) or not math.isfinite(raw_score):
-        raise ValueError(f"{q.name}: invalid score")
-    return ContractAnswer(q.name, "score", "answered", float(raw_score), probs, conf)
+        return ContractAnswer(q.name, "choice", "answered", chosen, probs, conf)
+    return ContractAnswer(q.name, "score", "answered", _finite_number(row["score"]), probs, conf)
 
 
-def _parse_contract_answers(provider: str, questions: tuple[ContractQuestion, ...], body: dict[str, Any]) -> dict[str, ContractAnswer]:
+def _normalize(backend: DecisionBackend, questions: list[Question], body: dict[str, Any]) -> dict[str, Answer]:
+    contract_qs = tuple(q.to_contract() for q in questions)
+    synthesized: set[str] = set()
+    if backend.provider != "openai_decisions":
+        body, synthesized = _normalize_system_one_payload(contract_qs, body)
     raw = body.get("answers")
-    if provider == "openai_decisions":
+    if backend.provider == "openai_decisions":
         if not isinstance(raw, list):
             raise ValueError("answers missing")
         by_name = {a.get("name"): a for a in raw if isinstance(a, dict)}
@@ -292,12 +417,13 @@ def _parse_contract_answers(provider: str, questions: tuple[ContractQuestion, ..
         if not isinstance(raw, dict):
             raise ValueError("answers missing")
         by_name = raw
-    return {q.name: _parse_single_answer(provider, q, by_name.get(q.name)) for q in questions}
-
-
-def _normalize(backend: DecisionBackend, questions: list[Question], body: dict[str, Any]) -> dict[str, Answer]:
-    parsed = _parse_contract_answers(backend.provider, tuple(q.to_contract() for q in questions), body)
-    return {name: Answer.from_contract(ans) for name, ans in parsed.items()}
+    out: dict[str, Answer] = {}
+    for q in contract_qs:
+        ans = _parse_single_answer(backend.provider, q, by_name.get(q.name))
+        if q.name in synthesized and ans.status == "answered":
+            ans = dataclasses.replace(ans, confidence=None)
+        out[q.name] = Answer.from_contract(ans)
+    return out
 
 
 class _HookAction:
@@ -334,8 +460,10 @@ def _summarize_answers(answers: dict[str, ContractAnswer]) -> dict[str, dict[str
         entry: dict[str, Any] = {"kind": ans.kind, "status": ans.status}
         if ans.status == "answered":
             entry["value"] = ans.value
-            conf = Answer.from_contract(ans).confidence
-            entry["confidence"] = round(conf, 6)
+            vigil_ans = Answer.from_contract(ans)
+            entry["confidence"] = round(vigil_ans.confidence, 6)
+            if vigil_ans.reported_confidence is not None:
+                entry["reported_confidence"] = round(vigil_ans.reported_confidence, 6)
         elif ans.reason:
             entry["reason"] = ans.reason
         summary[name] = entry
@@ -359,43 +487,37 @@ class Decider:
         *,
         telemetry: Any = None,
         on_event: Callable[[str, dict[str, Any]], Any] | None = None,
-        use_lib_decisions: bool | None = None,
     ):
         self.config = config
         self.store = store
         self.telemetry = telemetry
         self.on_event = on_event
-        self._use_lib = HAS_LIB_DECISIONS if use_lib_decisions is None else bool(use_lib_decisions and HAS_LIB_DECISIONS)
         self.backends = config.decision_backends()
         self._http: aiohttp.ClientSession | None = None
         #: A backend that just failed is skipped for a short while so a provider outage
         #: costs one timeout, not one per turn.
         self._cooldown: dict[str, float] = {}
-        self.last_result: DecisionResult | None = None
 
     @property
     def available(self) -> bool:
         return bool(self.backends)
-
-    @property
-    def using_lib_decisions(self) -> bool:
-        return self._use_lib
 
     async def close(self) -> None:
         if self._http:
             await self._http.close()
             self._http = None
 
-    def _emit_lifecycle(
-        self, purpose: str, backend: DecisionBackend, session_id: str | None, event_name: str, payload: dict[str, Any],
-    ) -> Any:
-        enriched = {"purpose": purpose, "backend": backend.name, "provider_kind": backend.provider, **payload}
-        enriched.setdefault("checkpoint", backend.checkpoint)
-        if self.telemetry is not None:
-            emit_hook = getattr(self.telemetry, "emit_decision_hook", None)
-            if callable(emit_hook):
-                emit_hook(event_name, enriched, session_id=session_id)
-        return self.on_event(event_name, enriched) if self.on_event is not None else _HookAction("continue")
+    def _coordinator(self, purpose: str, backend: DecisionBackend) -> _CoordinatorBridge | None:
+        if self.on_event is None:
+            return None
+        on_event = self.on_event
+
+        def emit_hook(event_name: str, payload: dict[str, Any]) -> Any:
+            enriched = {"purpose": purpose, "backend": backend.name, "provider_kind": backend.provider, **payload}
+            enriched.setdefault("checkpoint", backend.checkpoint)
+            return on_event(event_name, enriched)
+
+        return _CoordinatorBridge(emit_hook)
 
     def _auth_headers(self, backend: DecisionBackend) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -433,30 +555,38 @@ class Decider:
             raise DecisionFailure("unavailable", "transport_error")
         try:
             parsed = json.loads(b"".join(chunks))
-        except (UnicodeDecodeError, ValueError):
+        except (UnicodeDecodeError, ValueError, RecursionError):
             raise DecisionFailure("invalid", "response_shape")
         if not isinstance(parsed, dict):
             raise DecisionFailure("invalid", "response_shape")
         return parsed, request_id
 
-    async def _run_system_one(self, purpose: str, backend: DecisionBackend, request: DecisionRequest, session_id: str | None) -> DecisionResult:
-        coordinator = _CoordinatorBridge(lambda ev, data: self._emit_lifecycle(purpose, backend, session_id, ev, data))
+    async def _run_system_one(self, purpose: str, backend: DecisionBackend, request: DecisionRequest) -> DecisionResult:
+        coordinator = self._coordinator(purpose, backend)
+        if HAS_LIB_DECISIONS and _lib_runtime is not None:
+            synthesized: set[str] = set()
 
-        async def send(content: bytes, timeout_seconds: float) -> tuple[dict[str, Any], str | None]:
-            payload, request_id = await self._post_json(backend, content, timeout_seconds)
-            return _compat_system_one_payload(request.questions, payload), request_id
+            async def send(content: bytes, timeout_seconds: float) -> tuple[dict[str, Any], str | None]:
+                nonlocal synthesized
+                payload, request_id = await self._post_json(backend, content, timeout_seconds)
+                normalized, synthesized = _normalize_system_one_payload(request.questions, payload)
+                return normalized, request_id
 
-        if self._use_lib and _lib_runtime is not None:
             lib_backend = _lib_runtime.SystemOneBackend(
                 backend.name, backend.model, send, coordinator=coordinator, checkpoint=backend.checkpoint,
             )
             try:
-                return await lib_backend.decide(request)
+                result = await lib_backend.decide(request)
+                return _strip_synthesized_confidence(result, synthesized)
             finally:
                 await lib_backend.close()
         return await self._run_local_backend(backend, request, coordinator)
 
-    async def _run_local_backend(self, backend: DecisionBackend, request: DecisionRequest, coordinator: _CoordinatorBridge) -> DecisionResult:
+    async def _run_local_backend(
+        self, backend: DecisionBackend, request: DecisionRequest, coordinator: _CoordinatorBridge | None,
+    ) -> DecisionResult:
+        if not isinstance(backend.model, str) or not backend.model.strip():
+            raise ValueError("An explicit decision model is required")
         started = time.monotonic()
 
         def make_result(answers: dict[str, ContractAnswer], payload: dict[str, Any] | None = None, request_id: str | None = None) -> DecisionResult:
@@ -473,35 +603,66 @@ class Decider:
         def fail(status: AnswerStatus, reason: str) -> DecisionResult:
             return make_result({q.name: ContractAnswer(q.name, q.kind, status, reason=reason) for q in request.questions})
 
-        if request.allow_external_state is not True or not request.questions:
+        if (
+            request.allow_external_state is not True
+            or not request.questions
+            or not isinstance(request.state, (str, dict, list))
+            or isinstance(request.timeout_seconds, bool)
+            or not isinstance(request.timeout_seconds, (int, float))
+            or not math.isfinite(request.timeout_seconds)
+            or not 0.01 <= request.timeout_seconds <= 120
+        ):
             return fail("invalid", "invalid_or_unsupported_request")
-        check = await coordinator.hooks.emit("decision:request", {
-            "provider": backend.name, "model": backend.model, "checkpoint": backend.checkpoint, "questions": len(request.questions),
-        })
-        check = await coordinator.process_hook_result(check, "decision:request", backend.name)
-        if check.action == "deny":
-            return fail("unavailable", "host_denied")
 
         vigil_qs = [Question(q.name, q.kind, q.instructions, dict(q.choices) or None, list(q.levels) or None) for q in request.questions]
         try:
             wire_bytes = json.dumps(_wire(backend, request.state, vigil_qs), ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+        except (ValueError, TypeError, RecursionError):
+            return fail("invalid", "invalid_or_unsupported_request")
+
+        if coordinator is not None:
+            check = await coordinator.hooks.emit("decision:request", {
+                "provider": backend.name, "model": backend.model, "questions": len(request.questions),
+            })
+            check = await coordinator.process_hook_result(check, "decision:request", backend.name)
+            if check.action == "deny":
+                return fail("unavailable", "host_denied")
+
+        synthesized: set[str] = set()
+        try:
             async with asyncio.timeout(request.timeout_seconds):
                 payload, request_id = await self._post_json(backend, wire_bytes, request.timeout_seconds)
             if backend.provider != "openai_decisions":
-                payload = _compat_system_one_payload(request.questions, payload)
-            value = make_result(_parse_contract_answers(backend.provider, request.questions, payload), payload, request_id)
+                payload, synthesized = _normalize_system_one_payload(request.questions, payload)
+                rows = payload.get("answers")
+                if not isinstance(rows, dict) or set(rows) - {q.name for q in request.questions}:
+                    raise DecisionFailure("invalid", "answer_envelope")
+                by_name: dict[str, Any] = rows
+            else:
+                rows = payload.get("answers")
+                if not isinstance(rows, list):
+                    raise DecisionFailure("invalid", "answer_envelope")
+                by_name = {a.get("name"): a for a in rows if isinstance(a, dict)}
+            parsed_answers: dict[str, ContractAnswer] = {}
+            for q in request.questions:
+                try:
+                    parsed_answers[q.name] = _parse_single_answer(backend.provider, q, by_name.get(q.name))
+                except (KeyError, TypeError, ValueError):
+                    parsed_answers[q.name] = ContractAnswer(q.name, q.kind, "invalid", reason="invalid_answer")
+            value = _strip_synthesized_confidence(make_result(parsed_answers, payload, request_id), synthesized)
         except TimeoutError:
             value = fail("unavailable", "timeout")
         except DecisionFailure as exc:
             value = fail("invalid" if exc.status == "invalid" else "unavailable", exc.reason)
-        except (KeyError, TypeError, ValueError):
-            value = fail("invalid", "invalid_answer")
+        except (ValueError, TypeError, RecursionError):
+            value = fail("invalid", "response_shape")
 
-        await coordinator.hooks.emit("decision:response", {
-            "provider": backend.name, "model": value.reported_model, "requested_model": value.requested_model,
-            "usage": value.usage, "request_id": value.request_id, "elapsed_ms": value.elapsed_ms,
-            "statuses": {k: v.status for k, v in value.answers.items()}, "checkpoint": value.checkpoint, "cost": value.cost,
-        })
+        if coordinator is not None:
+            await coordinator.hooks.emit("decision:response", {
+                "provider": backend.name, "model": value.reported_model,
+                "usage": value.usage, "request_id": value.request_id, "elapsed_ms": value.elapsed_ms,
+                "statuses": {k: v.status for k, v in value.answers.items()}, "checkpoint": value.checkpoint, "cost": value.cost,
+            })
         return value
 
     def _record_outcome(
@@ -512,35 +673,53 @@ class Decider:
         vigil_answers = {n: Answer.from_contract(a) for n, a in result.answers.items()} if ok else None
         self._log(purpose, backend.name, elapsed_int, ok, vigil_answers, None if ok else failure_reason[:120])
         if self.telemetry is not None:
-            self.telemetry.emit_decision(
-                reflex=purpose, backend=backend.name, provider=backend.provider,
-                requested_model=result.requested_model, reported_model=result.reported_model,
-                checkpoint=result.checkpoint, elapsed_ms=result.elapsed_ms,
-                status="answered" if ok else "error", answers=_summarize_answers(result.answers),
-                request_id=result.request_id, usage=result.usage,
-                error_kind=failure_reason, session_id=session_id,
-            )
+            try:
+                self.telemetry.emit_decision(
+                    reflex=purpose, backend=backend.name, provider=backend.provider,
+                    requested_model=result.requested_model, reported_model=result.reported_model,
+                    checkpoint=result.checkpoint, elapsed_ms=result.elapsed_ms,
+                    status="answered" if ok else "error", answers=_summarize_answers(result.answers),
+                    request_id=result.request_id, usage=result.usage,
+                    error_kind=failure_reason, session_id=session_id,
+                )
+            except Exception:
+                pass
 
     async def decide(
         self, purpose: str, request: DecisionRequest, *, session_id: str | None = None, _per_backend_timeout: bool = False,
     ) -> DecisionResult | None:
-        """Execute a portable `DecisionRequest` across configured backends in order."""
+        """Execute a portable `DecisionRequest` across configured backends in order.
+
+        Strictly fail-open: backend configuration errors, recursion/serialization errors,
+        or transport errors never raise out of `decide()` and instead log, cool down the
+        failing backend, and fall through to the next backend or caller rules.
+        """
         if not self.backends or not request.questions or request.allow_external_state is not True:
             return None
         for backend in self.backends:
             if self._cooldown.get(backend.name, 0.0) > time.monotonic():
                 continue
-            effective_timeout = backend.timeout_seconds if _per_backend_timeout else (request.timeout_seconds or backend.timeout_seconds)
-            bound = DecisionRequest(
-                state=request.state, questions=request.questions, timeout_seconds=float(effective_timeout),
-                images=request.images, allow_external_state=request.allow_external_state,
-            )
-            if backend.provider == "openai_decisions":
-                coordinator = _CoordinatorBridge(lambda ev, data, b=backend: self._emit_lifecycle(purpose, b, session_id, ev, data))
-                result = await self._run_local_backend(backend, bound, coordinator)
-            else:
-                result = await self._run_system_one(purpose, backend, bound, session_id)
-            self.last_result = result
+            started = time.monotonic()
+            try:
+                effective_timeout = backend.timeout_seconds if _per_backend_timeout else (request.timeout_seconds or backend.timeout_seconds)
+                bound = DecisionRequest(
+                    state=request.state, questions=request.questions, timeout_seconds=float(effective_timeout),
+                    images=request.images, allow_external_state=request.allow_external_state,
+                )
+                if backend.provider == "openai_decisions":
+                    result = await self._run_local_backend(backend, bound, self._coordinator(purpose, backend))
+                else:
+                    result = await self._run_system_one(purpose, backend, bound)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                elapsed_ms = round((time.monotonic() - started) * 1000, 3)
+                reason = f"backend_error:{type(error).__name__}"
+                result = DecisionResult(
+                    backend=backend.name, requested_model=backend.model, reported_model=None,
+                    answers={q.name: ContractAnswer(q.name, q.kind, "unavailable", reason=reason) for q in request.questions},
+                    elapsed_ms=elapsed_ms, usage={}, request_id=None, checkpoint=None, cost={},
+                )
             failure_reason = _result_failure_reason(result)
             self._record_outcome(purpose, backend, result, failure_reason, session_id)
             if failure_reason is None:

@@ -29,3 +29,19 @@ jobs:
         env:
           TMPDIR: ${{ runner.os == 'macOS' && '/tmp' || '' }}
         run: uv run pytest
+
+  test-decisions:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies (with amplifier-lib-decisions)
+        run: uv sync --group dev --extra decisions
+      - name: Verify amplifier-lib-decisions active
+        run: uv run python -c "from vigil import decisions; assert decisions.HAS_LIB_DECISIONS is True"
+      - name: Lint
+        run: uv run ruff check src tests
+      - name: Test
+        run: uv run pytest

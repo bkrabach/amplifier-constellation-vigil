@@ -780,6 +780,25 @@ class Mind:
         finally:
             self.turns.pop(sid, None)
 
+    def _synthetic_session_id(self, suffix: str) -> str:
+        telemetry = getattr(self, "telemetry", None)
+        if telemetry is not None and hasattr(telemetry, "synthetic_session_id"):
+            try:
+                return telemetry.synthetic_session_id(suffix)
+            except Exception:
+                pass
+        slug = re.sub(r"[^a-z0-9_-]+", "-", self.config.agent_name.lower()).strip("-_") or "agent"
+        return f"vigil-{slug}-{suffix}"
+
+    def _emit_handoff(self, **kwargs: Any) -> None:
+        telemetry = getattr(self, "telemetry", None)
+        if telemetry is None:
+            return
+        try:
+            telemetry.emit_handoff(**kwargs)
+        except Exception:
+            log.debug("telemetry handoff skipped", exc_info=True)
+
     def _emit_turn_completed(
         self,
         sid: str,
@@ -797,23 +816,26 @@ class Mind:
         telemetry = getattr(self, "telemetry", None)
         if telemetry is None:
             return
-        model = self.daemon.engine_model() if hasattr(self.daemon, "engine_model") else ""
-        telemetry.emit_turn_completed(
-            session_id=sid,
-            place=scene.place,
-            surface=scene.surface,
-            audience=scene.audience,
-            mode=scene.mode,
-            effort=effort,
-            model=model,
-            duration_ms=int((time.monotonic() - started_at) * 1000),
-            status=status,
-            stop_reason=stop_reason,
-            spoke=spoke,
-            tool_count=tool_count,
-            error_kind=error_kind,
-            content=content,
-        )
+        try:
+            model = self.daemon.engine_model() if hasattr(self.daemon, "engine_model") else ""
+            telemetry.emit_turn_completed(
+                session_id=sid,
+                place=scene.place,
+                surface=scene.surface,
+                audience=scene.audience,
+                mode=scene.mode,
+                effort=effort,
+                model=model,
+                duration_ms=int((time.monotonic() - started_at) * 1000),
+                status=status,
+                stop_reason=stop_reason,
+                spoke=spoke,
+                tool_count=tool_count,
+                error_kind=error_kind,
+                content=content,
+            )
+        except Exception:
+            log.debug("telemetry turn_completed skipped", exc_info=True)
 
     _GAME_WORDS = re.compile(r"\b(mine(craft)?|block|build|craft|dig|chest|creeper|follow me|come (here|over|to me)|bring me|pickaxe|sword|torch|village|cave|farm|wood|stone|iron|diamond|inventory|hut|base|portal)\b", re.I)
 
@@ -833,12 +855,11 @@ class Mind:
         call = str(((meta.get(surfaces.CONVERSATIONS_META) or {}).get("conversationId")) or sid)
         actor = scene.actor.handle if scene.actor else "caller"
         result = await self.bridge.ask(self.http, said, actor, self.memory.name_of(scene.actor_person), call)
-        if (telemetry := getattr(self, "telemetry", None)) is not None:
-            telemetry.emit_handoff(
-                direction="outbound", kind="voice_to_game", status=str(result.get("state") or "unknown"),
-                source_surface="companion", target_surface="minecraft", session_id=sid,
-                content={"said": clip(said, 500)} if said else None,
-            )
+        self._emit_handoff(
+            direction="outbound", kind="voice_to_game", status=str(result.get("state") or "unknown"),
+            source_surface="companion", target_surface="minecraft", session_id=sid,
+            content={"said": clip(said, 500)} if said else None,
+        )
         if result["state"] == "replied":
             await link.front.send_notification("session/update", {"sessionId": sid, "update": {
                 "sessionUpdate": "agent_message_chunk", "messageId": secrets.token_hex(8), "content": {"type": "text", "text": result["text"]}}})
@@ -1746,12 +1767,11 @@ class Mind:
                 "INSERT INTO tasks(ts,goal,runtime,state,origin_session,place,place_label,person,audience) VALUES(?,?,?,?,?,?,?,?,?)",
                 (now(), goal[:8000], runtime, "queued", sid, scene.place, scene.place_label, scene.actor_person, scene.audience),
             )
-            if (telemetry := getattr(self, "telemetry", None)) is not None:
-                telemetry.emit_handoff(
-                    direction="outbound", kind="delegate_queued", status="queued",
-                    source_surface=scene.surface, target_runtime=runtime, task_id=task_id, session_id=sid,
-                    content={"goal": clip(goal, 500)},
-                )
+            self._emit_handoff(
+                direction="outbound", kind="delegate_queued", status="queued",
+                source_surface=scene.surface, target_runtime=runtime, task_id=task_id, session_id=sid,
+                content={"goal": clip(goal, 500)},
+            )
             self.daemon.kick()
             return f"Delegated as task #{task_id}. The result will come back to you in a later brief for this conversation."
         raise ToolError(f"Unknown tool {name}")
@@ -1854,12 +1874,11 @@ class Mind:
             there = Scene(session=last["session"] if last else "", surface=target.surface, place=target.place, place_label=target.place_label, audience="group")
             if last and self._wake_tool(there.session, there):
                 self.wake_target, note = (there.session, there), ""
-        if (telemetry := getattr(self, "telemetry", None)) is not None:
-            telemetry.emit_handoff(
-                direction="outbound", kind="follow_up_elsewhere", status="scheduled",
-                source_surface=scene.surface, target_surface=target.surface, session_id=scene.session,
-                content={"about": clip(about, 500)},
-            )
+        self._emit_handoff(
+            direction="outbound", kind="follow_up_elsewhere", status="scheduled",
+            source_surface=scene.surface, target_surface=target.surface, session_id=scene.session,
+            content={"about": clip(about, 500)},
+        )
         stays = "" if every else " It stays in your brief there until you close it with mind_cancel."
         return f"Held as follow-up #{thought_id}, due {when}. It will come back to you in {target.place_label}, the next time you are active there.{stays}{note}"
 
@@ -1907,13 +1926,12 @@ class Mind:
         if current and current["state"] == "cancelled":
             return
         self.store.run("UPDATE tasks SET state=?, result=?, error=?, finished=? WHERE id=?", (state, report[:20000], error, now(), task_id))
-        if (telemetry := getattr(self, "telemetry", None)) is not None:
-            telemetry.emit_handoff(
-                direction="inbound", kind="delegate_completed", status=state,
-                target_runtime=task["runtime"] or self.config.background_runtime, task_id=task_id,
-                session_id=task.get("origin_session") or f"task-{task_id}",
-                content={"report": clip(report, 500)} if report else None,
-            )
+        self._emit_handoff(
+            direction="inbound", kind="delegate_completed", status=state,
+            target_runtime=task["runtime"] or self.config.background_runtime, task_id=task_id,
+            session_id=task.get("origin_session") or self._synthetic_session_id(f"task-{task_id}"),
+            content={"report": clip(report, 500)} if report else None,
+        )
         outcome = report.strip() or (f"It did not finish: {error}" if error else "It ended without a report.")
         self.memory.thought_add(scene, "task", f'Task #{task_id} ("{clip(task["goal"], 140)}") {"finished" if state == "done" else "ended early"}. Report: {outcome[:3000]}',
                                 now(), "here", task["person"], data={"task": task_id})
@@ -1930,7 +1948,13 @@ class Mind:
         for start in range(0, len(scored), 24):
             chunk = scored[start:start + 24]
             state = {"entries": [{"index": i, "who": r["actor_name"], "heard": clip(r["heard"], 260), "agent_said": clip(r["said"], 260)} for i, r in enumerate(chunk)]}
-            answers = await self.decider.ask("salience", state, decisions.salience_questions(len(chunk)), timeout=8.0, session_id="dream") if self.decider.available else None
+            answers = (
+                await self.decider.ask(
+                    "salience", state, decisions.salience_questions(len(chunk)),
+                    timeout=8.0, session_id=self._synthetic_session_id("dream"),
+                )
+                if self.decider.available else None
+            )
             for i, row in enumerate(chunk):
                 if answers:
                     answer = answers.get(f"e{i}")

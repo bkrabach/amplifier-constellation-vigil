@@ -227,7 +227,7 @@ secret = "openai-key"
 
 ### Context Intelligence telemetry
 
-Disabled by default. When enabled, Vigil forwards redacted, non-blocking lifecycle events (`vigil:turn_completed`, `vigil:decision`, `vigil:monitor_tick`, `vigil:handoff`, `decision:request`, `decision:response`) to a Context Intelligence server's `POST /events` endpoint. Delivery is memory-bounded and strictly fail-open: an unreachable or failing endpoint never blocks or fails a turn, and raw conversation content is omitted unless `include_content = true`.
+Disabled by default. When enabled, Vigil forwards redacted, non-blocking lifecycle events (`vigil:turn_completed`, `vigil:decision`, `vigil:monitor_tick`, `vigil:handoff`) to a Context Intelligence server's `POST /events` endpoint. Delivery is memory-bounded and strictly fail-open: an unreachable or failing endpoint never blocks or fails a turn, and raw conversation content is omitted unless `include_content = true`. Even with `include_content = false`, event metadata still includes `place` identifiers (such as Slack workspace/channel IDs or room keys) along with `session_id` and `agent` labels—treat the configured telemetry endpoint accordingly. Bearer tokens are refused over plain `http://` to non-loopback hosts (use `https://`), and `token_file` paths must be owner-only regular files (`0600` on POSIX).
 
 ```toml
 [telemetry.context_intelligence]

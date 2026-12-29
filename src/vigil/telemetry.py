@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -33,6 +34,7 @@ from urllib.parse import urlsplit
 import aiohttp
 
 from .config import Config, ContextIntelligenceTelemetryConfig
+from .oscompat import private_file_readable
 
 log = logging.getLogger("vigil.telemetry")
 
@@ -41,39 +43,72 @@ _MAX_STRING_CHARS = 2048
 _MAX_DEPTH = 12
 _MAX_SESSION_ID_BYTES = 180
 _WARN_RATE_LIMIT_SECONDS = 60.0
+_MAX_RETRIES = 3
+_BASE_BACKOFF_SECONDS = 0.5
+_MAX_BACKOFF_SECONDS = 30.0
+
+_CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])")
 
 _SAFE_TOKEN_KEYS = frozenset({
     "input_tokens", "output_tokens", "total_tokens", "cached_tokens",
     "reasoning_tokens", "max_tokens", "token_count", "tokens",
+    "prompt_tokens", "completion_tokens",
 })
 _SECRET_EXACT_KEYS = frozenset({
-    "authorization", "proxy-authorization", "cookie", "set-cookie", "token", "secret",
-    "password", "passwd", "api_key", "apikey", "api-key", "x-api-key", "access_token",
-    "refresh_token", "id_token", "bearer", "credential", "credentials", "private_key",
+    "authorization", "proxy_authorization", "auth", "cookie", "set_cookie",
+    "token", "secret", "secret_key", "password", "passwd", "passphrase",
+    "api_key", "apikey", "x_api_key", "access_token", "refresh_token",
+    "id_token", "bearer", "credential", "credentials", "private_key",
     "client_secret",
 })
 _SECRET_KEY_SUFFIXES = (
-    "_token", "-token", "_secret", "-secret", "_password", "-password", "_passwd",
-    "_api_key", "-api-key", "_apikey", "_private_key", "_credential", "_credentials",
-    "_authorization",
+    "_token", "_secret", "_secret_key", "_password", "_passwd", "_passphrase",
+    "_api_key", "_apikey", "_private_key", "_credential", "_credentials",
+    "_authorization", "_auth",
+)
+
+_CRED_NAMES = (
+    r"x-api-key|api[_-]?key|secret[_-]?key|client[_-]?secret|"
+    r"access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|"
+    r"password|passwd|passphrase|token|secret|auth"
 )
 _SECRET_TEXT_PATTERNS = (
-    (re.compile(r"(?i)\b(authorization\s*[:=]\s*)(?:bearer|basic|token)\s+\S+"), rf"\1{_REDACTED}"),
+    # PEM private key blocks (complete or truncated)
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"), _REDACTED),
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$"), _REDACTED),
+    # Authorization / Proxy-Authorization headers and standalone Bearer/Basic tokens
+    (re.compile(r"(?i)\b((?:proxy-)?authorization\s*[:=]\s*)(?:bearer|basic|token)\s+\S+"), rf"\1{_REDACTED}"),
     (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}"), rf"\1 {_REDACTED}"),
-    (re.compile(r"(?i)\b(api[-_]?key\s*[:=]\s*)[^\s,;\"']+"), rf"\1{_REDACTED}"),
-    (re.compile(r"(?i)\b(x-api-key\s*[:=]\s*)[^\s,;\"']+"), rf"\1{_REDACTED}"),
+    # Embedded URL credentials (https://user:pass@host)
     (re.compile(r"(?i)(https?://)([^/\s:@]+:[^/\s@]+)@"), rf"\1{_REDACTED}@"),
-    (re.compile(r"\b(?:sk|ghp|gho|ghu|ghs|ghr|xoxb|xoxp|xapp|AKIA)[-_A-Za-z0-9]{12,}\b"), _REDACTED),
+    # Query-string secrets (?token=..., &access_token=..., &api_key=..., etc.)
+    (re.compile(rf"(?i)([?&](?:{_CRED_NAMES})=)[^&\s#\"']+"), rf"\1{_REDACTED}"),
+    # Quoted credential assignments (password="...", secret_key='...', "accessToken": "...")
+    (re.compile(rf"(?i)\b((?:{_CRED_NAMES})['\"]?\s*[:=]\s*)(['\"])(?:\\.|(?!\2).)*\2"), rf"\1\2{_REDACTED}\2"),
+    # Unquoted credential assignments (password=..., api_key: ..., token=...)
+    (re.compile(rf"(?i)\b((?:{_CRED_NAMES})['\"]?\s*[:=]\s*)(?!\[REDACTED\])[^\s,;\"'&]+"), rf"\1{_REDACTED}"),
+    # JWTs (header.payload.signature)
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"), _REDACTED),
+    # Provider/platform tokens with strict delimiters (no false positives on ordinary words)
+    (re.compile(r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}\b"), _REDACTED),
+    (re.compile(r"\bgh[opusr]_[A-Za-z0-9]{12,}\b"), _REDACTED),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{16,}\b"), _REDACTED),
+    (re.compile(r"\b(?:xox[aboprs]-|xoxe[-.]|xapp-)[A-Za-z0-9._-]{10,}\b"), _REDACTED),
+    (re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"), _REDACTED),
     (re.compile(r"\bAIza[A-Za-z0-9_-]{20,}\b"), _REDACTED),
 )
 
 
+def _normalize_key(key: str) -> str:
+    step = _CAMEL_RE.sub(r"\1_\2", key.strip())
+    return step.lower().replace("-", "_")
+
+
 def _is_secret_key(key: str) -> bool:
-    low = key.strip().lower()
-    if low in _SAFE_TOKEN_KEYS:
+    norm = _normalize_key(key)
+    if norm in _SAFE_TOKEN_KEYS:
         return False
-    return low in _SECRET_EXACT_KEYS or low.endswith(_SECRET_KEY_SUFFIXES)
+    return norm in _SECRET_EXACT_KEYS or norm.endswith(_SECRET_KEY_SUFFIXES)
 
 
 def redact_text(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
@@ -122,12 +157,28 @@ def safe_session_id(raw: str | None, fallback: str = "vigil-daemon") -> str:
     return cleaned
 
 
+def _is_loopback_host(host: str | None) -> bool:
+    if not host:
+        return False
+    low = host.strip().lower().rstrip(".")
+    if low == "localhost" or low.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(low).is_loopback
+    except ValueError:
+        return False
+
+
 def normalize_events_endpoint(endpoint: str) -> str | None:
     """Validate and normalize a Context Intelligence base or `/events` URL."""
     raw = (endpoint or "").strip()
     if not raw:
         return None
-    parts = urlsplit(raw)
+    try:
+        parts = urlsplit(raw)
+        _ = parts.port  # validate numeric port in [0, 65535]
+    except ValueError:
+        return None
     if parts.scheme not in ("http", "https") or not parts.hostname:
         return None
     if parts.username or parts.password or parts.query or parts.fragment:
@@ -170,15 +221,15 @@ def _read_token_file(config: Config, token_file: str) -> str | None:
     if not token_file:
         return None
     if "/" not in token_file and "\\" not in token_file and not token_file.startswith("."):
-        if value := config.secret(token_file):
-            return value
+        return config.secret(token_file)
+    path = Path(token_file).expanduser()
+    if not private_file_readable(path):
+        log.warning("Context Intelligence telemetry token_file is missing or not private (expected owner-only regular file)")
+        return None
     try:
-        path = Path(token_file).expanduser()
-        if path.is_file():
-            return path.read_text(encoding="utf-8").strip() or None
+        return path.read_text(encoding="utf-8").strip() or None
     except OSError:
-        pass
-    return None
+        return None
 
 
 def _resolve_token(config: Config, settings: ContextIntelligenceTelemetryConfig) -> str | None:
@@ -212,12 +263,26 @@ class ContextIntelligenceForwarder:
         self._enabled = bool(settings.enabled and self._endpoint)
         if settings.enabled and not self._endpoint:
             log.warning("Context Intelligence telemetry disabled: invalid or missing endpoint")
+        elif self._enabled and self._token and self._endpoint:
+            try:
+                parts = urlsplit(self._endpoint)
+            except ValueError:
+                parts = None
+            if parts is None or (parts.scheme == "http" and not _is_loopback_host(parts.hostname)):
+                self._enabled = False
+                self._endpoint = None
+                log.warning(
+                    "Context Intelligence telemetry disabled: refusing to send bearer token over plain HTTP to non-loopback host"
+                )
 
         slug = re.sub(r"[^a-z0-9_-]+", "-", agent_name.lower()).strip("-_") or "agent"
         self.workspace = settings.source_name.strip() or f"vigil-{slug}"
-        self._default_session_id = safe_session_id(f"vigil-{slug}-daemon")
+        source_slug = re.sub(r"[^a-z0-9_-]+", "-", self.workspace.lower()).strip("-_") or "vigil"
+        self._session_prefix = source_slug if slug in source_slug.split("-") else f"{source_slug}-{slug}"
+        self._default_session_id = safe_session_id(f"{self._session_prefix}-daemon")
 
         self._queue: deque[dict[str, Any]] = deque(maxlen=max(1, int(settings.max_queue_size)))
+        self._retry_counts: dict[str, int] = {}
         self._flush_event = asyncio.Event()
         self._stop_event = asyncio.Event()
         self._worker_task: asyncio.Task[None] | None = None
@@ -227,13 +292,19 @@ class ContextIntelligenceForwarder:
         self.sent_count = 0
         self.dropped_count = 0
         self.failed_count = 0
+        self._consecutive_failures = 0
+        self._backoff_until = 0.0
         self._last_warn_at: dict[str, float] = {}
 
     @classmethod
     def from_config(cls, config: Config) -> ContextIntelligenceForwarder:
-        settings = config.context_intelligence_telemetry()
-        token = _resolve_token(config, settings) if settings.enabled else None
-        return cls(settings, agent_name=config.agent_name, token=token)
+        try:
+            settings = config.context_intelligence_telemetry()
+            token = _resolve_token(config, settings) if settings.enabled else None
+            return cls(settings, agent_name=config.agent_name, token=token)
+        except Exception as error:
+            log.warning("Context Intelligence telemetry disabled: configuration error (%s)", type(error).__name__)
+            return cls(ContextIntelligenceTelemetryConfig(enabled=False), agent_name=getattr(config, "agent_name", "Agent"))
 
     @property
     def enabled(self) -> bool:
@@ -250,6 +321,10 @@ class ContextIntelligenceForwarder:
     @property
     def queued_count(self) -> int:
         return len(self._queue)
+
+    def synthetic_session_id(self, suffix: str) -> str:
+        """Return an agent/source-scoped synthetic session ID to prevent cross-agent collisions."""
+        return safe_session_id(f"{self._session_prefix}-{suffix}", fallback=self._default_session_id)
 
     def _warn_rate_limited(self, key: str, message: str, *args: Any) -> None:
         now_mono = time.monotonic()
@@ -273,6 +348,8 @@ class ContextIntelligenceForwarder:
                 session_id=safe_session_id(session_id, fallback=self._default_session_id),
             )
             if self._queue.maxlen is not None and len(self._queue) >= self._queue.maxlen:
+                evicted = self._queue[0]
+                self._retry_counts.pop(evicted.get("idempotency_key", ""), None)
                 self.dropped_count += 1
                 self._warn_rate_limited(
                     "overflow",
@@ -328,10 +405,6 @@ class ContextIntelligenceForwarder:
             payload["error_kind"] = error_kind
         return self.emit("vigil:decision", payload, session_id=session_id)
 
-    def emit_decision_hook(self, event_name: str, payload: dict[str, Any], *, session_id: str | None = None) -> bool:
-        """Emit redacted `decision:request` or `decision:response` lifecycle hooks."""
-        return self.emit(event_name, dict(payload), session_id=session_id)
-
     def emit_monitor_tick(
         self, *, monitor: str, kind: str, status: str, changed_count: int, elapsed_ms: int,
         changed: bool = False, drafted: bool = False, error_kind: str | None = None,
@@ -343,7 +416,7 @@ class ContextIntelligenceForwarder:
         }
         if error_kind:
             payload["error_kind"] = error_kind
-        return self.emit("vigil:monitor_tick", payload, session_id=f"{self._default_session_id}-monitor-{monitor}")
+        return self.emit("vigil:monitor_tick", payload, session_id=self.synthetic_session_id(f"monitor-{monitor}"))
 
     def emit_handoff(
         self, *, direction: str, kind: str, status: str, source_surface: str = "",
@@ -372,13 +445,31 @@ class ContextIntelligenceForwarder:
 
     async def _worker(self) -> None:
         while not self._stop_event.is_set():
+            remaining_backoff = self._backoff_until - time.monotonic()
+            if remaining_backoff > 0:
+                try:
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=remaining_backoff)
+                    break
+                except TimeoutError:
+                    pass
             try:
                 await asyncio.wait_for(self._flush_event.wait(), timeout=self.settings.flush_interval_seconds)
             except TimeoutError:
                 pass
+            if self._stop_event.is_set():
+                break
             self._flush_event.clear()
             if self._queue:
-                await self.flush()
+                try:
+                    await self.flush()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    self._warn_rate_limited(
+                        "worker_flush_error",
+                        "Context Intelligence telemetry worker flush error (%s)",
+                        type(error).__name__,
+                    )
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -386,22 +477,40 @@ class ContextIntelligenceForwarder:
             headers["Authorization"] = f"Bearer {self._token}"
         return headers
 
+    def _requeue_front(self, items: list[dict[str, Any]]) -> None:
+        if not items:
+            return
+        if self._queue.maxlen is not None:
+            available = max(0, self._queue.maxlen - len(self._queue))
+            if len(items) > available:
+                overflow = len(items) - available
+                for dropped_env in items[:overflow]:
+                    self._retry_counts.pop(dropped_env.get("idempotency_key", ""), None)
+                self.dropped_count += overflow
+                items = items[overflow:]
+        if items:
+            self._queue.extendleft(reversed(items))
+
     async def _post_one(
         self, http: aiohttp.ClientSession, envelope: dict[str, Any], headers: dict[str, str], timeout: aiohttp.ClientTimeout
-    ) -> tuple[bool, bool]:
-        """Return (delivered, abort_batch). Strictly fail-open on HTTP/network errors."""
+    ) -> str:
+        """Return 'ok' | 'transient' | 'auth' | 'permanent'. Strictly fail-open on HTTP/network errors."""
         assert self._endpoint is not None
         try:
             async with http.post(self._endpoint, json=envelope, headers=headers, timeout=timeout, allow_redirects=False) as resp:
                 if resp.status < 300:
-                    return True, False
+                    return "ok"
                 self._warn_rate_limited(f"http_{resp.status}", "Context Intelligence telemetry delivery failed (HTTP %d)", resp.status)
-                return False, (resp.status >= 500 or resp.status in (401, 403, 429))
+                if resp.status in (401, 403):
+                    return "auth"
+                if resp.status == 429 or resp.status >= 500:
+                    return "transient"
+                return "permanent"
         except asyncio.CancelledError:
             raise
         except Exception as error:
             self._warn_rate_limited(f"err_{type(error).__name__}", "Context Intelligence telemetry delivery error (%s)", type(error).__name__)
-            return False, True
+            return "transient"
 
     async def flush(self, *, max_events: int | None = None, flush_all: bool = False) -> int:
         """Send up to `batch_size` (or all) queued events. Strictly fail-open."""
@@ -418,39 +527,93 @@ class ContextIntelligenceForwarder:
             timeout = aiohttp.ClientTimeout(total=self.settings.timeout_seconds)
             headers = self._headers()
             for index, envelope in enumerate(batch):
-                ok, abort = await self._post_one(self._http, envelope, headers, timeout)
-                if ok:
+                key = envelope.get("idempotency_key", "")
+                try:
+                    outcome = await self._post_one(self._http, envelope, headers, timeout)
+                except asyncio.CancelledError:
+                    self._requeue_front(batch[index:])
+                    raise
+                if outcome == "ok":
                     sent += 1
                     self.sent_count += 1
+                    self._consecutive_failures = 0
+                    self._backoff_until = 0.0
+                    self._retry_counts.pop(key, None)
                     continue
                 self.failed_count += 1
-                if abort:
-                    self.failed_count += len(batch) - index - 1
-                    break
+                if outcome == "permanent":
+                    self._retry_counts.pop(key, None)
+                    continue
+                self._consecutive_failures += 1
+                delay = min(_MAX_BACKOFF_SECONDS, _BASE_BACKOFF_SECONDS * (2 ** min(self._consecutive_failures - 1, 6)))
+                self._backoff_until = time.monotonic() + delay
+                if outcome == "transient":
+                    attempts = self._retry_counts.get(key, 0) + 1
+                    if attempts < _MAX_RETRIES:
+                        self._retry_counts[key] = attempts
+                        self._requeue_front(batch[index:])
+                    else:
+                        self._retry_counts.pop(key, None)
+                        self.dropped_count += 1
+                        self._requeue_front(batch[index + 1 :])
+                else:
+                    # Auth failure: drop failed item, keep unsent items for potential recovery after backoff.
+                    self._retry_counts.pop(key, None)
+                    self.dropped_count += 1
+                    self._requeue_front(batch[index + 1 :])
+                break
             return sent
+
+    @staticmethod
+    async def _cancel_task(task: asyncio.Task[None]) -> None:
+        if task.done():
+            return
+        task.cancel()
+        try:
+            await task
+        except BaseException:
+            pass
+
+    async def _stop_worker(self, drain_budget: float) -> None:
+        task = self._worker_task
+        self._worker_task = None
+        if task is None:
+            return
+        try:
+            async with asyncio.timeout(drain_budget):
+                await task
+        except TimeoutError:
+            await self._cancel_task(task)
+        except asyncio.CancelledError:
+            await self._cancel_task(task)
+            raise
+        except Exception:
+            pass
 
     async def close(self) -> None:
         self._stop_event.set()
         self._flush_event.set()
-        if self._worker_task is not None:
-            self._worker_task.cancel()
-            try:
-                await self._worker_task
-            except (asyncio.CancelledError, Exception):
-                pass
-            self._worker_task = None
-        if self._enabled and self._queue:
-            try:
-                async with asyncio.timeout(min(self.settings.timeout_seconds, 2.0)):
-                    await self.flush(flush_all=True)
-            except Exception:
-                pass
-        if self._http is not None and not self._external_http:
-            try:
-                await self._http.close()
-            except Exception:
-                pass
-            self._http = None
+        drain_budget = min(max(self.settings.timeout_seconds, 0.2), 2.0)
+        try:
+            await self._stop_worker(drain_budget)
+            if self._enabled and self._queue:
+                try:
+                    async with asyncio.timeout(drain_budget):
+                        await self.flush(flush_all=True)
+                except (TimeoutError, Exception):
+                    pass
+        finally:
+            if self._queue:
+                self.dropped_count += len(self._queue)
+                self._queue.clear()
+                self._retry_counts.clear()
+            if self._http is not None and not self._external_http:
+                http = self._http
+                self._http = None
+                try:
+                    await http.close()
+                except Exception:
+                    pass
 
     def snapshot(self) -> dict[str, Any]:
         return {

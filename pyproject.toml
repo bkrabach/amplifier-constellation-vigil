@@ -13,7 +13,7 @@ dependencies = [
 
 [project.optional-dependencies]
 decisions = [
-  "amplifier-lib-decisions @ git+https://github.com/microsoft/amplifier-lib-decisions@main",
+  "amplifier-lib-decisions @ git+https://github.com/microsoft/amplifier-lib-decisions@c094b533ab915843bc0683a696dac30efb3697d4",
 ]
 
 [project.scripts]

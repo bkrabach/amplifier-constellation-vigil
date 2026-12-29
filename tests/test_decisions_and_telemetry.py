@@ -6,11 +6,14 @@ import asyncio
 import datetime
 import json
 import logging
+import os
 import socket
+import sys
 import time
 from pathlib import Path
 from typing import Any
 
+import pytest
 from aiohttp import web
 
 from vigil import decisions
@@ -18,10 +21,12 @@ from vigil.config import Config, ContextIntelligenceTelemetryConfig
 from vigil.daemon import Daemon
 from vigil.decisions import Decider, DecisionRequest
 from vigil.store import Store
+from vigil.surfaces import Scene
 from vigil.telemetry import (
     ContextIntelligenceForwarder,
     compute_idempotency_key,
     normalize_events_endpoint,
+    redact_text,
     redact_value,
     safe_session_id,
 )
@@ -49,6 +54,10 @@ def _unused_local_port() -> int:
         return sock.getsockname()[1]
 
 
+def _modes() -> list[bool]:
+    return [False, True] if decisions.HAS_LIB_DECISIONS else [False]
+
+
 async def _mock_decision_handler(request: web.Request) -> web.Response:
     body = await request.json()
     if request.path == "/v1/systemone":
@@ -57,7 +66,7 @@ async def _mock_decision_handler(request: web.Request) -> web.Response:
             if spec["type"] == "noul":
                 answers[name] = {"type": "noul", "noul": 0.85 if name != "e1" else 0.15}
             elif name == "effort":
-                # Omit `confidence` to verify compat shim with SystemOne servers.
+                # Omit `confidence` to verify legacy SystemOne compatibility.
                 answers[name] = {
                     "type": "choice", "choice": "high",
                     "probabilities": {"low": 0.05, "medium": 0.15, "high": 0.80},
@@ -99,15 +108,82 @@ async def _mock_decision_handler(request: web.Request) -> web.Response:
     return web.Response(status=404, text="not found")
 
 
-# ---- Decision adapter & amplifier-lib-decisions contract tests -----------------------
+# ---- Decision adapter & amplifier-lib-decisions parity tests -------------------------
 
 
-def test_all_four_reflexes_system_one_contract_and_fallback(tmp_path: Path):
-    """All 4 Vigil reflexes work on both native amplifier-lib-decisions and built-in fallback."""
+@pytest.mark.parametrize("use_lib", _modes())
+def test_all_four_reflexes_and_parity_both_modes(tmp_path: Path, monkeypatch, use_lib: bool):
+    """Exact parity across real amplifier-lib-decisions and fallback on success, legacy, refusal, malformed, timeout."""
+    monkeypatch.setattr(decisions, "HAS_LIB_DECISIONS", use_lib)
 
-    async def scenario(use_lib: bool) -> None:
+    async def scenario() -> None:
         secret_val = "dec-" + "secret-" + "99887766"
-        runner, base_url = await _start_server(_mock_decision_handler)
+        mode_state = {"kind": "normal"}
+
+        async def handle(request: web.Request) -> web.Response:
+            kind = mode_state["kind"]
+            if kind == "normal":
+                return await _mock_decision_handler(request)
+            if kind == "legacy_and_conflicting":
+                # Legacy omitted `type`, numeric-string probs, conflicting confidence, malformed confidence.
+                return web.json_response({
+                    "model": "jev-legacy",
+                    "answers": {
+                        "effort": {
+                            "choice": "high",
+                            "probabilities": {"low": "0.10", "medium": "0.35", "high": "0.55"},
+                            "confidence": 0.99,
+                        },
+                        "recall": {"noul": "0.80"},
+                    },
+                })
+            if kind == "malformed_confidence":
+                return web.json_response({
+                    "model": "jev-legacy",
+                    "answers": {
+                        "effort": {
+                            "type": "choice", "choice": "high",
+                            "probabilities": [
+                                {"value": "low", "probability": "0.05"},
+                                {"value": "medium", "probability": "0.15"},
+                                {"value": "high", "probability": "0.80"},
+                            ],
+                            "confidence": 1.75,
+                        },
+                        "recall": {"type": "noul", "noul": 0.25},
+                    },
+                })
+            if kind == "refusal":
+                return web.json_response({
+                    "model": "jev-refusal",
+                    "answers": {
+                        "effort": {"type": "refusal"},
+                        "recall": {"type": "refusal"},
+                    },
+                })
+            if kind == "malformed":
+                return web.json_response({
+                    "model": "jev-bad",
+                    "answers": {
+                        "effort": {"type": "bogus", "choice": "high", "probabilities": {"low": 0.1, "medium": 0.2, "high": 0.7}},
+                        "recall": {"type": "noul", "noul": 0.5},
+                    },
+                })
+            if kind == "extra_key":
+                return web.json_response({
+                    "model": "jev-extra",
+                    "answers": {
+                        "effort": {"type": "choice", "choice": "high", "probabilities": {"low": 0.1, "medium": 0.2, "high": 0.7}},
+                        "recall": {"type": "noul", "noul": 0.5},
+                        "unexpected": {"type": "noul", "noul": 0.5},
+                    },
+                })
+            if kind == "timeout":
+                await asyncio.sleep(0.6)
+                return web.json_response({"answers": {}})
+            return web.Response(status=500)
+
+        runner, base_url = await _start_server(handle)
         try:
             home = tmp_path / f"home-{use_lib}"
             home.mkdir()
@@ -128,53 +204,376 @@ secret = "dec-key"
             config.write_secret("dec-key", secret_val)
             store = Store(home / "state.sqlite3")
             hooks: list[tuple[str, dict[str, Any]]] = []
-            decider = Decider(config, store, on_event=lambda n, p: hooks.append((n, p)), use_lib_decisions=use_lib)
+            telemetry_events: list[tuple[str, dict[str, Any]]] = []
+
+            class _SpyTelemetry:
+                def emit_decision(self, **kwargs: Any) -> bool:
+                    telemetry_events.append(("vigil:decision", kwargs))
+                    return True
+
+            decider = Decider(config, store, telemetry=_SpyTelemetry(), on_event=lambda n, p: hooks.append((n, p)))
             try:
-                assert decider.using_lib_decisions is (use_lib and decisions.HAS_LIB_DECISIONS)
-                triage = await decider.ask(
-                    "triage", {"latest_message": f"private note {secret_val}"}, decisions.triage_questions(), session_id="s-1"
+                # 1. Normal decide() + all 4 reflexes
+                req = DecisionRequest(
+                    state={"latest_message": f"private note {secret_val}"},
+                    questions=tuple(q.to_contract() for q in decisions.triage_questions()),
+                    timeout_seconds=2.0,
+                    allow_external_state=True,
                 )
-                assert triage is not None
-                assert triage["effort"].value == "high" and triage["effort"].confidence == 0.80
-                assert triage["recall"].value == 0.85 and triage["recall"].confidence == 0.85
-                assert decider.last_result is not None
-                assert decider.last_result.reported_model == "jev-2026-04-01"
-                assert decider.last_result.checkpoint == "ckpt-2026-a"
-                assert decider.last_result.request_id == "req-sys1-001"
-                assert decider.last_result.usage == {"input_tokens": 42, "output_tokens": 4, "total_tokens": 46}
+                result = await decider.decide("triage", req, session_id="s-1")
+                assert result is not None
+                assert result.reported_model == "jev-2026-04-01"
+                assert result.checkpoint == "ckpt-2026-a"
+                assert result.request_id == "req-sys1-001"
+                assert result.usage == {"input_tokens": 42, "output_tokens": 4, "total_tokens": 46}
+                assert result.answers["effort"].confidence is None  # synthesized confidence stripped
+                effort_ans = decisions.Answer.from_contract(result.answers["effort"])
+                assert effort_ans.value == "high" and effort_ans.confidence == 0.80 and effort_ans.reported_confidence is None
 
                 routed = await decider.ask("voice_route", {"caller_said": "dig a tunnel"}, [decisions.GAME_TALK], session_id="s-2")
                 assert routed is not None and routed["route"].value == "game" and routed["route"].confidence == 0.90
 
-                salience = await decider.ask("salience", {"entries": [{"index": 0}, {"index": 1}, {"index": 2}]}, decisions.salience_questions(3), session_id="dream")
+                salience = await decider.ask("salience", {"entries": [{"index": 0}, {"index": 1}]}, decisions.salience_questions(2), session_id="s-dream")
                 assert salience is not None and salience["e0"].value == 0.85 and salience["e1"].value == 0.15
 
                 fin = await decider.ask("finished", {"goal": "ship", "final_report": "shipped"}, [decisions.FINISHED], session_id="s-3")
                 assert fin is not None and fin["finished"].value == "done" and fin["finished"].confidence == 0.92
 
-                req_events = [p for n, p in hooks if n == "decision:request"]
-                res_events = [p for n, p in hooks if n == "decision:response"]
-                assert len(req_events) == 4 and len(res_events) == 4
+                # In-process hooks received redacted lifecycle events; telemetry received ONE clean event per call.
+                assert len([p for n, p in hooks if n == "decision:request"]) == 4
+                assert len([p for n, p in hooks if n == "decision:response"]) == 4
+                assert len(telemetry_events) == 4
+                assert all(ev == "vigil:decision" for ev, _ in telemetry_events)
                 serialized = json.dumps(hooks)
                 assert secret_val not in serialized and "private note" not in serialized and "dig a tunnel" not in serialized
-                assert req_events[0]["checkpoint"] == "ckpt-2026-a"
-                assert res_events[0]["model"] == "jev-2026-04-01"
-                assert res_events[0]["request_id"] == "req-sys1-001"
-                assert res_events[0]["statuses"] == {"effort": "answered", "recall": "answered"}
+
+                # 2. Legacy omitted type + numeric strings + conflicting confidence (prefers probabilities[value])
+                mode_state["kind"] = "legacy_and_conflicting"
+                conflicting = await decider.ask("triage", {"latest_message": "plan"}, decisions.triage_questions())
+                assert conflicting is not None
+                assert conflicting["effort"].value == "high"
+                assert conflicting["effort"].confidence == pytest.approx(0.55)
+                assert conflicting["effort"].reported_confidence == pytest.approx(0.99)
+                assert conflicting["recall"].value == pytest.approx(0.80)
+                assert telemetry_events[-1][1]["answers"]["effort"]["confidence"] == pytest.approx(0.55)
+                assert telemetry_events[-1][1]["answers"]["effort"]["reported_confidence"] == pytest.approx(0.99)
+
+                # 3. Malformed / out-of-range provider confidence treated as absent (no invalidation / no cooldown)
+                mode_state["kind"] = "malformed_confidence"
+                malformed_conf = await decider.ask("triage", {"latest_message": "plan"}, decisions.triage_questions())
+                assert malformed_conf is not None
+                assert malformed_conf["effort"].value == "high"
+                assert malformed_conf["effort"].confidence == pytest.approx(0.80)
+                assert malformed_conf["effort"].reported_confidence is None
+                assert "sys1" not in decider._cooldown
+
+                # 4. Provider refusal does NOT trigger cooldown
+                mode_state["kind"] = "refusal"
+                refused = await decider.ask("triage", {"latest_message": "x"}, decisions.triage_questions())
+                assert refused is not None
+                assert refused["effort"].refused is True and refused["effort"].confidence == 0.0
+                assert "sys1" not in decider._cooldown
+
+                # 5. Malformed response type -> invalid + cooldown
+                mode_state["kind"] = "malformed"
+                assert await decider.ask("triage", {"latest_message": "x"}, decisions.triage_questions()) is None
+                assert "sys1" in decider._cooldown
+
+                # 6. Extra unexpected answer key -> invalid envelope + cooldown
+                decider._cooldown.clear()
+                mode_state["kind"] = "extra_key"
+                assert await decider.ask("triage", {"latest_message": "x"}, decisions.triage_questions()) is None
+                assert "sys1" in decider._cooldown
+
+                # 7. Timeout -> unavailable + cooldown
+                decider._cooldown.clear()
+                mode_state["kind"] = "timeout"
+                assert await decider.ask("triage", {"latest_message": "x"}, decisions.triage_questions(), timeout=0.1) is None
+                assert "sys1" in decider._cooldown
+                last_row = store.one("SELECT ok, error FROM decisions ORDER BY id DESC LIMIT 1")
+                assert last_row is not None and last_row["ok"] == 0 and last_row["error"] == "timeout"
             finally:
                 await decider.close()
                 store.close()
         finally:
             await runner.cleanup()
 
-    asyncio.run(scenario(use_lib=False))
-    if decisions.HAS_LIB_DECISIONS:
-        asyncio.run(scenario(use_lib=True))
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("use_lib", _modes())
+def test_fail_open_blank_model_and_recursion_error_both_modes(tmp_path: Path, monkeypatch, use_lib: bool):
+    """Blank model ValueError and deeply nested JSON RecursionError never crash turns; log, cool down, fall back."""
+    monkeypatch.setattr(decisions, "HAS_LIB_DECISIONS", use_lib)
+
+    async def scenario() -> None:
+        deep_json_response = '{"a":' * 10000 + "1" + "}" * 10000
+
+        async def handle(request: web.Request) -> web.Response:
+            if request.path == "/deep":
+                return web.Response(text=deep_json_response, content_type="application/json")
+            return web.json_response({
+                "model": "ok-model",
+                "answers": {"route": {"type": "choice", "choice": "call", "probabilities": {"game": 0.1, "call": 0.9}, "confidence": 0.9}},
+            })
+
+        runner, base_url = await _start_server(handle)
+        try:
+            # 1. Blank model falls through to healthy backup without raising ValueError.
+            cfg = _write_config(
+                tmp_path,
+                f"""
+[agent]
+name = "Polaris"
+[[decisions.backends]]
+name = "blank-model"
+provider = "system_one"
+endpoint = "{base_url}/ok"
+model = "   "
+auth = "none"
+[[decisions.backends]]
+name = "healthy"
+provider = "system_one"
+endpoint = "{base_url}/ok"
+model = "jev-ok"
+auth = "none"
+""",
+            )
+            store = Store(tmp_path / "state.sqlite3")
+            decider = Decider(cfg, store)
+            try:
+                ans = await decider.ask("voice_route", {"caller_said": "hi"}, [decisions.GAME_TALK])
+                assert ans is not None and ans["route"].value == "call"
+                assert "blank-model" in decider._cooldown
+                rows = store.q("SELECT backend, ok, error FROM decisions ORDER BY id")
+                assert rows[0]["backend"] == "blank-model" and rows[0]["ok"] == 0 and rows[0]["error"] == "backend_error:ValueError"
+                assert rows[1]["backend"] == "healthy" and rows[1]["ok"] == 1
+            finally:
+                await decider.close()
+                store.close()
+
+            # 2. Deeply nested request state (json.dumps RecursionError) -> fail-open None + cooldown.
+            deep_state: dict[str, Any] = {}
+            cur = deep_state
+            for _ in range(1500):
+                nxt: dict[str, Any] = {}
+                cur["n"] = nxt
+                cur = nxt
+            cfg_deep = _write_config(
+                tmp_path,
+                f"""
+[agent]
+name = "Polaris"
+[[decisions.backends]]
+name = "deep-resp"
+provider = "system_one"
+endpoint = "{base_url}/deep"
+model = "jev-ok"
+auth = "none"
+""",
+            )
+            store2 = Store(tmp_path / "state2.sqlite3")
+            decider2 = Decider(cfg_deep, store2)
+            try:
+                assert await decider2.ask("voice_route", deep_state, [decisions.GAME_TALK]) is None
+                assert "deep-resp" in decider2._cooldown
+                # 3. Deeply nested response JSON (json.loads RecursionError) -> fail-open None + cooldown.
+                decider2._cooldown.clear()
+                assert await decider2.ask("voice_route", {"caller_said": "normal"}, [decisions.GAME_TALK]) is None
+                assert "deep-resp" in decider2._cooldown
+                last_row = store2.one("SELECT ok, error FROM decisions ORDER BY id DESC LIMIT 1")
+                assert last_row is not None and last_row["ok"] == 0 and last_row["error"] == "response_shape"
+            finally:
+                await decider2.close()
+                store2.close()
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("use_lib", _modes())
+def test_real_reflex_thresholds_in_mind_both_modes(tmp_path: Path, monkeypatch, use_lib: bool):
+    """Real Mind reflexes (_triage, _voice_to_game, dream salience, Home finished) respect probability-mass thresholds."""
+    monkeypatch.setattr(decisions, "HAS_LIB_DECISIONS", use_lib)
+
+    async def scenario() -> None:
+        state_ctrl = {"triage_high_prob": 0.45, "route_game_prob": 0.55, "finished_continue_prob": 0.50}
+
+        async def handle(request: web.Request) -> web.Response:
+            body = await request.json()
+            qs = body["questions"]
+            if "effort" in qs:
+                p_high = state_ctrl["triage_high_prob"]
+                p_med = round(1.0 - p_high - 0.10, 4)
+                return web.json_response({
+                    "model": "jev-test",
+                    "answers": {
+                        "effort": {
+                            "type": "choice", "choice": "high",
+                            "probabilities": {"low": 0.10, "medium": p_med, "high": p_high},
+                            "confidence": 0.99,  # intentionally conflicting!
+                        },
+                        "recall": {"type": "noul", "noul": 0.70},
+                    },
+                })
+            if "route" in qs:
+                p_game = state_ctrl["route_game_prob"]
+                return web.json_response({
+                    "model": "jev-test",
+                    "answers": {
+                        "route": {
+                            "type": "choice", "choice": "game",
+                            "probabilities": {"game": p_game, "call": round(1.0 - p_game, 4)},
+                            "confidence": 0.98,  # intentionally conflicting!
+                        },
+                    },
+                })
+            if "e0" in qs:
+                return web.json_response({
+                    "model": "jev-test",
+                    "answers": {
+                        "e0": {"noul": "0.85"},
+                        "e1": {"noul": "0.20"},
+                    },
+                })
+            if "finished" in qs:
+                p_cont = state_ctrl["finished_continue_prob"]
+                return web.json_response({
+                    "model": "jev-test",
+                    "answers": {
+                        "finished": {
+                            "type": "choice", "choice": "continue",
+                            "probabilities": {"done": 0.20, "continue": p_cont, "blocked": round(0.80 - p_cont, 4)},
+                            "confidence": 0.97,  # intentionally conflicting!
+                        },
+                    },
+                })
+            return web.Response(status=404)
+
+        runner, base_url = await _start_server(handle)
+        try:
+            home = tmp_path / f"mind-{use_lib}"
+            home.mkdir()
+            config = _write_config(
+                home,
+                f"""
+[agent]
+name = "Tron"
+[owner]
+name = "Ada"
+os_user = "ada"
+[[decisions.backends]]
+name = "sys1"
+provider = "system_one"
+endpoint = "{base_url}/v1/systemone"
+model = "jev-latest"
+auth = "none"
+[telemetry.context_intelligence]
+enabled = true
+endpoint = "http://127.0.0.1:1"
+source_name = "amplifier-ring"
+""",
+            )
+            daemon = Daemon(config)
+            try:
+                scene = Scene(session="s-triage", surface="slack", place="slack:T1:C1", audience="owner", mode="direct", heard="Please investigate this subtle distributed race condition in detail.")
+                # 1. _triage: prob 0.45 < 0.55 MUST fall back to "medium" despite reported confidence=0.99
+                effort, wants_recall = await daemon.mind._triage(scene)
+                assert effort == "medium" and wants_recall is True
+                state_ctrl["triage_high_prob"] = 0.70
+                effort2, _ = await daemon.mind._triage(scene)
+                assert effort2 == "high"
+
+                # 2. _voice_to_game: prob 0.55 < 0.65 MUST NOT route despite reported confidence=0.98
+                voice_scene = Scene(session="s-voice", surface="companion", place="voice:1", audience="owner", mode="voice", heard="Let us talk about architecture")
+                assert await daemon.mind._voice_to_game(None, "s-voice", voice_scene, {}, {}) is None
+
+                # 3. dream (salience): numeric-string noul scores entries and uses agent-prefixed session ID
+                daemon.memory.journal_add(
+                    Scene(session="s1", surface="slack", place="slack:T1:C1", audience="owner", mode="direct", heard="Remember the release window is Tuesday"),
+                    "Noted.", "", "end_turn",
+                )
+                daemon.memory.journal_add(
+                    Scene(session="s2", surface="slack", place="slack:T1:C1", audience="owner", mode="direct", heard="ok cool"),
+                    "Sure.", "", "end_turn",
+                )
+
+                async def _noop_run(*_args, **_kwargs):
+                    return "", "end_turn"
+
+                with monkeypatch.context() as mp:
+                    mp.setattr(daemon.mind.home, "run", _noop_run)
+                    dream_res = await daemon.mind.dream()
+                assert dream_res == {"entries": 2, "kept": 1}
+                dream_events = [e for e in daemon.telemetry._queue if e["event"] == "vigil:decision" and e["data"]["reflex"] == "salience"]
+                assert len(dream_events) == 1
+                assert dream_events[0]["data"]["session_id"] == "amplifier-ring-tron-dream"
+
+                # 4. Home._run (finished): prob 0.50 < 0.60 stops after 1 turn despite confidence=0.97; prob 0.70 continues!
+                prompts_sent: list[str] = []
+
+                class _FakeProc:
+                    alive = True
+                    spec = type("S", (), {"cwd": str(home), "mind_tools": False})()
+                    initialize_result: dict[str, Any] = {}
+
+                    async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+                        if method == "session/new":
+                            return {"sessionId": "bg-1"}
+                        if method == "session/prompt":
+                            prompts_sent.append(params["prompt"][0]["text"])
+                            return {"stopReason": "end_turn"}
+                        return {}
+
+                async def _fake_runtime(_name: str):
+                    return _FakeProc()
+
+                monkeypatch.setattr(daemon.mind.home, "_runtime", _fake_runtime)
+                bg_scene = Scene(session="bg", surface="background", place="slack:T1:C1", audience="owner")
+                await daemon.mind.home.run(bg_scene, "goal text", "native", check_finished="finish all steps")
+                assert len(prompts_sent) == 1
+
+                prompts_sent.clear()
+                state_ctrl["finished_continue_prob"] = 0.70
+                await daemon.mind.home.run(bg_scene, "goal text", "native", check_finished="finish all steps")
+                assert len(prompts_sent) == 3  # 1 initial + 2 continuations max
+            finally:
+                await daemon.telemetry.close()
+                await daemon.decider.close()
+                daemon.store.close()
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(scenario())
 
 
 def test_openai_decisions_backend_contract_and_hooks(tmp_path: Path):
     async def run() -> None:
-        runner, base_url = await _start_server(_mock_decision_handler)
+        mode = {"kind": "normal"}
+
+        async def handle(request: web.Request) -> web.Response:
+            if mode["kind"] == "normal":
+                return await _mock_decision_handler(request)
+            if mode["kind"] == "no_probs_fallback":
+                return web.json_response({
+                    "model": "oai-dec-2026",
+                    "answers": [{"name": "finished", "type": "choice", "choice": "done", "confidence": 0.77}],
+                })
+            return web.json_response({
+                "model": "oai-dec-2026",
+                "answers": [{
+                    "name": "finished", "type": "choice", "choice": "continue",
+                    "probabilities": [
+                        {"value": "done", "probability": "0.20"},
+                        {"value": "continue", "probability": "0.55"},
+                        {"value": "blocked", "probability": "0.25"},
+                    ],
+                    "confidence": 0.99,
+                }],
+            })
+
+        runner, base_url = await _start_server(handle)
         try:
             cfg = _write_config(
                 tmp_path,
@@ -192,12 +591,28 @@ auth = "none"
             hooks: list[tuple[str, dict[str, Any]]] = []
             decider = Decider(cfg, on_event=lambda n, p: hooks.append((n, p)))
             try:
-                ans = await decider.ask("finished", {"goal": "x", "final_report": "more left"}, [decisions.FINISHED])
-                assert ans is not None and ans["finished"].value == "continue" and ans["finished"].confidence == 0.8
-                assert decider.last_result is not None
-                assert decider.last_result.reported_model == "oai-dec-2026"
-                assert decider.last_result.request_id == "req-oai-002"
+                req = DecisionRequest(
+                    state={"goal": "x", "final_report": "more left"},
+                    questions=(decisions.FINISHED.to_contract(),),
+                    timeout_seconds=2.0,
+                    allow_external_state=True,
+                )
+                res = await decider.decide("finished", req)
+                assert res is not None
+                assert res.reported_model == "oai-dec-2026" and res.request_id == "req-oai-002"
+                assert decisions.Answer.from_contract(res.answers["finished"]).confidence == pytest.approx(0.8)
                 assert [n for n, _ in hooks] == ["decision:request", "decision:response"]
+
+                # Fallback to reported_confidence when probabilities omitted
+                mode["kind"] = "no_probs_fallback"
+                ans2 = await decider.ask("finished", {"goal": "x"}, [decisions.FINISHED])
+                assert ans2 is not None and ans2["finished"].confidence == pytest.approx(0.77)
+
+                # Prefer probabilities[value] over conflicting reported_confidence
+                mode["kind"] = "conflict"
+                ans3 = await decider.ask("finished", {"goal": "x"}, [decisions.FINISHED])
+                assert ans3 is not None and ans3["finished"].confidence == pytest.approx(0.55)
+                assert ans3["finished"].reported_confidence == pytest.approx(0.99)
             finally:
                 await decider.close()
         finally:
@@ -294,14 +709,16 @@ model = "jev"
 auth = "none"
 """,
             )
-            decider = Decider(config, on_event=lambda name, _p: "deny" if name == "decision:request" else "continue")
+            store = Store(tmp_path / "state.sqlite3")
+            decider = Decider(config, store, on_event=lambda name, _p: "deny" if name == "decision:request" else "continue")
             try:
                 assert await decider.ask("voice_route", {"caller_said": "hi"}, [decisions.GAME_TALK]) is None
                 assert hit is False
-                assert decider.last_result is not None
-                assert decider.last_result.answers["route"].reason == "host_denied"
+                row = store.one("SELECT ok, error FROM decisions ORDER BY id DESC LIMIT 1")
+                assert row is not None and row["ok"] == 0 and row["error"] == "host_denied"
             finally:
                 await decider.close()
+                store.close()
         finally:
             await runner.cleanup()
 
@@ -323,23 +740,125 @@ def test_telemetry_disabled_by_default_is_noop(tmp_path: Path):
     asyncio.run(fwd.close())
 
 
-def test_telemetry_secret_redaction_and_safe_session_id():
+def test_telemetry_fail_open_init_http_token_guard_and_private_token_file(tmp_path: Path, caplog):
+    """Malformed URLs never crash startup; plain HTTP + bearer to non-loopback is refused; token_file requires private perms."""
+    for bad_url in (
+        "http://[::1",
+        "http://127.0.0.1:99999",
+        "http://127.0.0.1:notaport",
+        "https://user:pw@example.com",
+        "ftp://127.0.0.1:8000",
+    ):
+        assert normalize_events_endpoint(bad_url) is None
+        fwd = ContextIntelligenceForwarder(
+            ContextIntelligenceTelemetryConfig(enabled=True, endpoint=bad_url),
+            agent_name="Polaris",
+        )
+        assert fwd.enabled is False
+
+    # Daemon startup with malformed endpoint succeeds with telemetry disabled.
+    bad_cfg = _write_config(
+        tmp_path,
+        """
+[agent]
+name = "Polaris"
+[telemetry.context_intelligence]
+enabled = true
+endpoint = "http://[::1"
+""",
+    )
+    daemon = Daemon(bad_cfg)
+    try:
+        assert daemon.telemetry.enabled is False
+    finally:
+        asyncio.run(daemon.telemetry.close())
+        asyncio.run(daemon.decider.close())
+        daemon.store.close()
+
+    # Plain HTTP + bearer token to non-loopback host is rejected; HTTPS or loopback is allowed.
+    tok = "ci-tok-" + "9988776655"
+    with caplog.at_level(logging.WARNING, logger="vigil.telemetry"):
+        remote_http = ContextIntelligenceForwarder(
+            ContextIntelligenceTelemetryConfig(enabled=True, endpoint="http://ci.example.com:8000"),
+            token=tok,
+        )
+    assert remote_http.enabled is False
+    assert any("plain HTTP" in r.message for r in caplog.records)
+    assert tok not in " ".join(r.message for r in caplog.records)
+
+    remote_https = ContextIntelligenceForwarder(
+        ContextIntelligenceTelemetryConfig(enabled=True, endpoint="https://ci.example.com:8000"),
+        token=tok,
+    )
+    assert remote_https.enabled is True
+    loopback_http = ContextIntelligenceForwarder(
+        ContextIntelligenceTelemetryConfig(enabled=True, endpoint="http://localhost:8000"),
+        token=tok,
+    )
+    assert loopback_http.enabled is True
+
+    # token_file enforces private_file_readable (POSIX 0600, non-symlink).
+    if sys.platform != "win32":
+        open_file = tmp_path / "open-token.txt"
+        open_file.write_text("leaked-token-123456\n", encoding="utf-8")
+        os.chmod(open_file, 0o644)
+        cfg_open = _write_config(
+            tmp_path,
+            f"""
+[agent]
+name = "Polaris"
+[telemetry.context_intelligence]
+enabled = true
+endpoint = "http://127.0.0.1:8000"
+token_file = "{open_file}"
+""",
+        )
+        fwd_open = ContextIntelligenceForwarder.from_config(cfg_open)
+        assert fwd_open._token is None
+
+        os.chmod(open_file, 0o600)
+        fwd_priv = ContextIntelligenceForwarder.from_config(cfg_open)
+        assert fwd_priv._token == "leaked-token-123456"
+
+
+def test_telemetry_secret_redaction_no_false_positives_and_comprehensive_coverage():
     synth_bearer = "tok_" + "demo_" + "0123456789abcdef"
     synth_gh = "gh" + "p_" + "A1b2C3d4E5f6G7h8I9j0"
+    synth_sk = "sk-" + "proj-" + "AbCdEfGhIjKlMnOpQr"
+    synth_xoxe = "xoxe-" + "1-" + "AbCdEfGhIjKlMnOpQr"
+    synth_jwt = "eyJhbGciOiJIUzI1NiJ9" + "." + "eyJzdWIiOiIxMjM0NTY3OCJ9" + "." + "signatureValue12345"
+    synth_pem = "-----BEGIN " + "RSA PRIVATE KEY-----\nMIIEfakeBodyLine\n-----END " + "RSA PRIVATE KEY-----"
+
+    # Zero false positives on ordinary words!
+    benign = "Topics: skateboarding-competition-2026, ghost-in-the-shell-1995, skype-conference-room-42, ghoul_hunter_12345678."
+    assert redact_text(benign) == benign
+
     payload = {
         "authorization": f"Bearer {synth_bearer}",
         "api_key": "raw-api-key-val",
-        "access_token": "raw-access-val",
+        "secret_key": "raw-secret-key-val",
+        "auth": "raw-auth-val",
+        "passphrase": "raw-passphrase-val",
+        "accessToken": "raw-camel-access-val",
+        "author": "Ada",
         "usage": {"input_tokens": 120, "output_tokens": 15, "total_tokens": 135},
-        "note": f"Header Authorization: Bearer {synth_bearer} and url https://alice:pass123@example.com/path and {synth_gh}",
+        "note": (
+            f"Header Authorization: Bearer {synth_bearer}; "
+            f"url https://alice:pass123@example.com/path?token=qtok987&access_token=qacc654; "
+            f'password="my secret pass" secret_key=unquotedVal123 {synth_gh} {synth_sk} {synth_xoxe} {synth_jwt}\n'
+            f"{synth_pem}"
+        ),
         "nested": [{"client_secret": "shh", "status": "ok"}],
     }
     redacted = redact_value(payload, extra_secrets=(synth_bearer,))
-    assert redacted["authorization"] == "[REDACTED]" and redacted["api_key"] == "[REDACTED]"
-    assert redacted["access_token"] == "[REDACTED]"
+    for key in ("authorization", "api_key", "secret_key", "auth", "passphrase", "accessToken"):
+        assert redacted[key] == "[REDACTED]"
+    assert redacted["author"] == "Ada"
     assert redacted["usage"] == {"input_tokens": 120, "output_tokens": 15, "total_tokens": 135}
-    assert synth_bearer not in redacted["note"] and synth_gh not in redacted["note"] and "pass123" not in redacted["note"]
-    assert "https://[REDACTED]@example.com/path" in redacted["note"]
+    note = redacted["note"]
+    for leaked in (synth_bearer, synth_gh, synth_sk, synth_xoxe, synth_jwt, "pass123", "qtok987", "qacc654", "my secret pass", "unquotedVal123", "MIIEfakeBodyLine"):
+        assert leaked not in note
+    assert "https://[REDACTED]@example.com/path?token=[REDACTED]&access_token=[REDACTED]" in note
     assert redacted["nested"][0] == {"client_secret": "[REDACTED]", "status": "ok"}
 
     assert safe_session_id("../bad/path\x00id") == "..-bad-path-id"
@@ -347,7 +866,247 @@ def test_telemetry_secret_redaction_and_safe_session_id():
     assert len(safe_session_id("x" * 400).encode("utf-8")) <= 180
     assert normalize_events_endpoint("http://127.0.0.1:8000") == "http://127.0.0.1:8000/events"
     assert normalize_events_endpoint("http://127.0.0.1:8000/events/") == "http://127.0.0.1:8000/events"
-    assert normalize_events_endpoint("https://user:pw@example.com") is None
+
+
+def test_multi_agent_synthetic_session_ids_no_collision(tmp_path: Path, monkeypatch):
+    """Multiple agents sharing one Context Intelligence server and workspace never collide on dream/task/monitor IDs."""
+    async def run() -> None:
+        cfg_tron = _write_config(
+            tmp_path / "tron",
+            '[agent]\nname = "Tron"\n[telemetry.context_intelligence]\nenabled = true\nendpoint = "http://127.0.0.1:8000"\nsource_name = "amplifier-ring"\n',
+        ) if (tmp_path / "tron").mkdir() is None else None
+        cfg_edna = _write_config(
+            tmp_path / "edna",
+            '[agent]\nname = "Edna"\n[telemetry.context_intelligence]\nenabled = true\nendpoint = "http://127.0.0.1:8000"\nsource_name = "amplifier-ring"\n',
+        ) if (tmp_path / "edna").mkdir() is None else None
+        assert cfg_tron is not None and cfg_edna is not None
+        d_tron = Daemon(cfg_tron)
+        d_edna = Daemon(cfg_edna)
+        try:
+            assert d_tron.mind._synthetic_session_id("dream") == "amplifier-ring-tron-dream"
+            assert d_edna.mind._synthetic_session_id("dream") == "amplifier-ring-edna-dream"
+            assert d_tron.mind._synthetic_session_id("task-1") != d_edna.mind._synthetic_session_id("task-1")
+
+            d_tron.telemetry.emit_monitor_tick(monitor="inbox", kind="briefing", status="quiet", changed_count=0, elapsed_ms=10)
+            d_edna.telemetry.emit_monitor_tick(monitor="inbox", kind="briefing", status="quiet", changed_count=0, elapsed_ms=10)
+            assert d_tron.telemetry._queue[0]["data"]["session_id"] == "amplifier-ring-tron-monitor-inbox"
+            assert d_edna.telemetry._queue[0]["data"]["session_id"] == "amplifier-ring-edna-monitor-inbox"
+
+            # Verify _run_task without origin_session uses agent-prefixed task session ID.
+            async def _fake_home_run(*_args, **_kwargs):
+                return "done", "end_turn"
+
+            monkeypatch.setattr(d_tron.mind.home, "run", _fake_home_run)
+            task_id = d_tron.store.run(
+                "INSERT INTO tasks(ts,goal,runtime,state,origin_session,place,place_label,person,audience) VALUES(?,?,?,?,?,?,?,?,?)",
+                (time.time(), "audit", "native", "queued", "", "slack:T1:C1", "ops", "owner", "owner"),
+            )
+            task_row = d_tron.store.one("SELECT * FROM tasks WHERE id=?", (task_id,))
+            assert task_row is not None
+            await d_tron.mind._run_task(dict(task_row))
+            handoffs = [e for e in d_tron.telemetry._queue if e["event"] == "vigil:handoff"]
+            assert handoffs[-1]["data"]["session_id"] == f"amplifier-ring-tron-task-{task_id}"
+        finally:
+            await d_tron.telemetry.close()
+            await d_tron.decider.close()
+            d_tron.store.close()
+            await d_edna.telemetry.close()
+            await d_edna.decider.close()
+            d_edna.store.close()
+
+    asyncio.run(run())
+
+
+def test_telemetry_transient_requeue_backoff_and_recovery():
+    """Transient 503/429 failures re-queue unsent events in FIFO order with backoff and deliver on recovery."""
+
+    async def run() -> None:
+        statuses = [503, 429, 202, 202, 202]
+        received_seqs: list[int] = []
+
+        async def handle(request: web.Request) -> web.Response:
+            body = await request.json()
+            code = statuses.pop(0) if statuses else 202
+            if code < 300:
+                received_seqs.append(body["data"]["seq"])
+                return web.json_response({"status": "queued"}, status=code)
+            return web.Response(status=code, text="transient")
+
+        runner, base_url = await _start_server(handle)
+        try:
+            fwd = ContextIntelligenceForwarder(
+                ContextIntelligenceTelemetryConfig(enabled=True, endpoint=base_url, source_name="vigil-test", batch_size=10, timeout_seconds=1.0)
+            )
+            try:
+                for seq in range(3):
+                    fwd.emit("vigil:monitor_tick", {"seq": seq})
+                assert await fwd.flush() == 0
+                assert fwd.failed_count == 1 and fwd.queued_count == 3 and fwd._backoff_until > time.monotonic()
+                assert [e["data"]["seq"] for e in fwd._queue] == [0, 1, 2]
+
+                assert await fwd.flush() == 0
+                assert fwd.failed_count == 2 and fwd.queued_count == 3
+                assert [e["data"]["seq"] for e in fwd._queue] == [0, 1, 2]
+
+                assert await fwd.flush() == 3
+                assert received_seqs == [0, 1, 2] and fwd.sent_count == 3 and fwd.queued_count == 0 and fwd._backoff_until == 0.0
+
+                # Exhausting retry budget drops the poison event after _MAX_RETRIES while preserving remaining events.
+                statuses[:] = [503, 503, 503, 202]
+                received_seqs.clear()
+                fwd.emit("vigil:monitor_tick", {"seq": 10})
+                fwd.emit("vigil:monitor_tick", {"seq": 11})
+                assert await fwd.flush() == 0 and fwd.queued_count == 2
+                assert await fwd.flush() == 0 and fwd.queued_count == 2
+                assert await fwd.flush() == 0 and fwd.queued_count == 1 and fwd.dropped_count == 1
+                assert await fwd.flush() == 1 and received_seqs == [11]
+            finally:
+                await fwd.close()
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(run())
+
+
+def test_telemetry_close_graceful_drain_drop_accounting_and_cancellation():
+    """close() lets an in-flight POST finish, accounts undelivered events as dropped, and propagates caller CancelledError."""
+
+    async def run() -> None:
+        in_flight = asyncio.Event()
+        release = asyncio.Event()
+        delivered = 0
+
+        async def handle_controlled(_request: web.Request) -> web.Response:
+            nonlocal delivered
+            in_flight.set()
+            await release.wait()
+            delivered += 1
+            return web.json_response({"status": "queued"}, status=202)
+
+        runner, base_url = await _start_server(handle_controlled)
+        try:
+            # 1. Graceful worker drain: close() waits for in-flight POST instead of cancelling mid-POST.
+            fwd = ContextIntelligenceForwarder(
+                ContextIntelligenceTelemetryConfig(enabled=True, endpoint=base_url, batch_size=1, flush_interval_seconds=0.05, timeout_seconds=1.0)
+            )
+            fwd.start()
+            fwd.emit("vigil:turn_completed", {"seq": 1})
+            await asyncio.wait_for(in_flight.wait(), timeout=2.0)
+
+            async def _release_soon() -> None:
+                await asyncio.sleep(0.08)
+                release.set()
+
+            rel_task = asyncio.create_task(_release_soon())
+            await fwd.close()
+            await rel_task
+            assert delivered == 1 and fwd.sent_count == 1 and fwd.dropped_count == 0 and fwd.queued_count == 0
+
+            # 2. Undelivered events on timeout during close() are explicitly counted as dropped.
+            in_flight.clear()
+            release.clear()
+            fwd2 = ContextIntelligenceForwarder(
+                ContextIntelligenceTelemetryConfig(enabled=True, endpoint=base_url, batch_size=10, timeout_seconds=0.2)
+            )
+            fwd2.emit("vigil:turn_completed", {"seq": 1})
+            fwd2.emit("vigil:turn_completed", {"seq": 2})
+            await fwd2.close()
+            assert fwd2.queued_count == 0 and fwd2.dropped_count == 2
+
+            # 3. Caller CancelledError during close() is never swallowed.
+            in_flight.clear()
+            release.clear()
+            fwd3 = ContextIntelligenceForwarder(
+                ContextIntelligenceTelemetryConfig(enabled=True, endpoint=base_url, batch_size=1, flush_interval_seconds=0.05, timeout_seconds=2.0)
+            )
+            fwd3.start()
+            fwd3.emit("vigil:turn_completed", {"seq": 1})
+            await asyncio.wait_for(in_flight.wait(), timeout=2.0)
+            close_task = asyncio.create_task(fwd3.close())
+            await asyncio.sleep(0.05)
+            close_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await close_task
+            assert fwd3._worker_task is None
+            assert fwd3._http is None
+        finally:
+            release.set()
+            await runner.cleanup()
+
+    asyncio.run(run())
+
+
+def test_telemetry_worker_survives_flush_error_and_mind_guards_broken_telemetry(tmp_path: Path):
+    """Unexpected flush errors never kill the worker permanently, and broken telemetry never fails a Mind turn."""
+
+    async def run() -> None:
+        received: list[dict[str, Any]] = []
+
+        async def handle(request: web.Request) -> web.Response:
+            received.append(await request.json())
+            return web.json_response({"status": "queued"}, status=202)
+
+        runner, base_url = await _start_server(handle)
+        try:
+            fwd = ContextIntelligenceForwarder(
+                ContextIntelligenceTelemetryConfig(enabled=True, endpoint=base_url, batch_size=1, flush_interval_seconds=0.05, timeout_seconds=1.0)
+            )
+            real_flush = fwd.flush
+            calls = {"n": 0}
+
+            async def flaky_flush(*args: Any, **kwargs: Any) -> int:
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise RuntimeError("unexpected worker bug")
+                return await real_flush(*args, **kwargs)
+
+            fwd.flush = flaky_flush  # type: ignore[method-assign]
+            fwd.start()
+            try:
+                fwd.emit("vigil:monitor_tick", {"seq": 1})
+                deadline = time.monotonic() + 2.0
+                while len(received) < 1 and time.monotonic() < deadline:
+                    await asyncio.sleep(0.03)
+                assert len(received) == 1 and calls["n"] >= 2
+            finally:
+                await fwd.close()
+
+            # Broken telemetry object attached to Mind must never fail a turn.
+            config = _write_config(tmp_path, '[agent]\nname = "Polaris"\n[owner]\nname = "Ada"\nos_user = "ada"\n')
+            daemon = Daemon(config)
+            try:
+                class _BrokenTelemetry:
+                    def emit_turn_completed(self, **_kwargs: Any) -> None:
+                        raise RuntimeError("telemetry exploded")
+
+                    def emit_handoff(self, **_kwargs: Any) -> None:
+                        raise RuntimeError("telemetry exploded")
+
+                daemon.mind.telemetry = _BrokenTelemetry()
+
+                class _FakeRuntime:
+                    spec = type("S", (), {"name": "native", "mind_tools": False})()
+                    initialize_result = {}
+
+                    async def request(self, _method: str, _params: dict[str, Any]) -> dict[str, Any]:
+                        return {"stopReason": "end_turn"}
+
+                class _FakeLink:
+                    runtime = _FakeRuntime()
+
+                reply = await daemon.mind.prompt(
+                    _FakeLink(),
+                    {"sessionId": "s-guard", "prompt": [{"type": "text", "text": "hello"}]},
+                )
+                assert reply == {"stopReason": "end_turn"}
+            finally:
+                await daemon.telemetry.close()
+                await daemon.decider.close()
+                daemon.store.close()
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(run())
 
 
 def test_telemetry_batching_schema_and_auth_sources(tmp_path: Path, monkeypatch):
@@ -459,7 +1218,7 @@ def test_telemetry_bounded_queue_overflow():
 
 
 def test_telemetry_fail_open_unreachable_and_500(caplog):
-    """Down and 500 endpoints fail open, never raise, and rate-limit warnings."""
+    """Down and 500 endpoints fail open, never raise, re-queue unsent items, and rate-limit warnings."""
 
     async def run() -> None:
         dead_fwd = ContextIntelligenceForwarder(
@@ -467,14 +1226,14 @@ def test_telemetry_fail_open_unreachable_and_500(caplog):
         )
         try:
             with caplog.at_level(logging.WARNING, logger="vigil.telemetry"):
-                dead_fwd.emit("vigil:turn_completed", {"status": "done"})
-                dead_fwd.emit("vigil:turn_completed", {"status": "done"})
-                assert await dead_fwd.flush() == 0 and dead_fwd.failed_count == 2
-                dead_fwd.emit("vigil:turn_completed", {"status": "done"})
-                assert await dead_fwd.flush() == 0 and dead_fwd.failed_count == 3
+                dead_fwd.emit("vigil:turn_completed", {"status": "done", "seq": 1})
+                dead_fwd.emit("vigil:turn_completed", {"status": "done", "seq": 2})
+                assert await dead_fwd.flush() == 0 and dead_fwd.failed_count == 1 and dead_fwd.queued_count == 2
+                assert await dead_fwd.flush() == 0 and dead_fwd.failed_count == 2 and dead_fwd.queued_count == 2
             assert len([r for r in caplog.records if "delivery error" in r.message]) == 1
         finally:
             await dead_fwd.close()
+        assert dead_fwd.dropped_count >= 2
 
         async def handle_500(_req: web.Request) -> web.Response:
             return web.Response(status=500, text="fail")
@@ -487,7 +1246,7 @@ def test_telemetry_fail_open_unreachable_and_500(caplog):
             try:
                 fwd500.emit("vigil:decision", {"reflex": "triage"})
                 fwd500.emit("vigil:decision", {"reflex": "salience"})
-                assert await fwd500.flush() == 0 and fwd500.failed_count == 2
+                assert await fwd500.flush() == 0 and fwd500.failed_count == 1 and fwd500.queued_count == 2
             finally:
                 await fwd500.close()
         finally:
@@ -563,7 +1322,7 @@ tool = "fetch"
 
 
 def test_daemon_end_to_end_lifecycle_telemetry(tmp_path: Path):
-    """End-to-end Vigil turn with triage decision and delegate handoff emits canonical CI events."""
+    """End-to-end Vigil turn with triage decision and delegate handoff emits canonical non-duplicate CI events."""
 
     async def run() -> None:
         ci_events: list[dict[str, Any]] = []
@@ -617,13 +1376,9 @@ batch_size = 10
                 )
                 daemon.mind.tokens["tok"] = "s-e2e"
                 await daemon.mind.call("tok", "mind_delegate", {"goal": "Run a full cross-platform regression sweep"})
-                assert await daemon.telemetry.flush(flush_all=True) >= 4
+                assert await daemon.telemetry.flush(flush_all=True) == 3
                 names = [ev["event"] for ev in ci_events]
-                assert "decision:request" in names
-                assert "decision:response" in names
-                assert "vigil:decision" in names
-                assert "vigil:turn_completed" in names
-                assert "vigil:handoff" in names
+                assert names == ["vigil:decision", "vigil:turn_completed", "vigil:handoff"]
                 turn_ev = next(ev for ev in ci_events if ev["event"] == "vigil:turn_completed")
                 assert turn_ev["data"]["effort"] == "high"
                 assert turn_ev["data"]["status"] == "done"
@@ -631,6 +1386,7 @@ batch_size = 10
                 dec_ev = next(ev for ev in ci_events if ev["event"] == "vigil:decision")
                 assert dec_ev["data"]["reflex"] == "triage"
                 assert dec_ev["data"]["answers"]["effort"]["value"] == "high"
+                assert dec_ev["data"]["answers"]["effort"]["confidence"] == 0.8
             finally:
                 await daemon.telemetry.close()
                 await daemon.decider.close()
