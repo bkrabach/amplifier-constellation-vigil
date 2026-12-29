@@ -868,6 +868,30 @@ def test_telemetry_secret_redaction_no_false_positives_and_comprehensive_coverag
     assert normalize_events_endpoint("http://127.0.0.1:8000/events/") == "http://127.0.0.1:8000/events"
 
 
+def test_telemetry_redact_text_redos_regression_and_quoted_escapes():
+    """Adversarial unterminated quoted strings and 128 KB repeated PEM headers stay linear and fast."""
+    adversarial_quoted = "token='" + r"\a" * 40
+    t0 = time.monotonic()
+    res_quoted = redact_text(adversarial_quoted)
+    elapsed_quoted = time.monotonic() - t0
+    assert elapsed_quoted < 0.1
+    assert res_quoted == adversarial_quoted
+
+    pem_header = "-----BEGIN " + "RSA PRIVATE KEY-----\n"
+    adversarial_pem = pem_header * ((128 * 1024) // len(pem_header) + 1)
+    assert len(adversarial_pem) >= 128 * 1024
+    t1 = time.monotonic()
+    res_pem = redact_text(adversarial_pem)
+    elapsed_pem = time.monotonic() - t1
+    assert elapsed_pem < 0.1
+    assert "[REDACTED]" in res_pem and "PRIVATE KEY" not in res_pem
+
+    # Normal quoted credentials (including escaped quotes) still redact cleanly.
+    normal = r"""password="my \"quoted\" secret" token='can\'t-leak' api_key="plain-val" """
+    redacted = redact_text(normal)
+    assert redacted == """password="[REDACTED]" token='[REDACTED]' api_key="[REDACTED]" """
+
+
 def test_multi_agent_synthetic_session_ids_no_collision(tmp_path: Path, monkeypatch):
     """Multiple agents sharing one Context Intelligence server and workspace never collide on dream/task/monitor IDs."""
     async def run() -> None:

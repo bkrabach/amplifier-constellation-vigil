@@ -40,6 +40,7 @@ log = logging.getLogger("vigil.telemetry")
 
 _REDACTED = "[REDACTED]"
 _MAX_STRING_CHARS = 2048
+_MAX_REDACT_INPUT_CHARS = 4096
 _MAX_DEPTH = 12
 _MAX_SESSION_ID_BYTES = 180
 _WARN_RATE_LIMIT_SECONDS = 60.0
@@ -84,7 +85,7 @@ _SECRET_TEXT_PATTERNS = (
     # Query-string secrets (?token=..., &access_token=..., &api_key=..., etc.)
     (re.compile(rf"(?i)([?&](?:{_CRED_NAMES})=)[^&\s#\"']+"), rf"\1{_REDACTED}"),
     # Quoted credential assignments (password="...", secret_key='...', "accessToken": "...")
-    (re.compile(rf"(?i)\b((?:{_CRED_NAMES})['\"]?\s*[:=]\s*)(['\"])(?:\\.|(?!\2).)*\2"), rf"\1\2{_REDACTED}\2"),
+    (re.compile(rf"(?i)\b((?:{_CRED_NAMES})['\"]?\s*[:=]\s*)(['\"])(?:\\.|(?!\2)[^\\])*\2"), rf"\1\2{_REDACTED}\2"),
     # Unquoted credential assignments (password=..., api_key: ..., token=...)
     (re.compile(rf"(?i)\b((?:{_CRED_NAMES})['\"]?\s*[:=]\s*)(?!\[REDACTED\])[^\s,;\"'&]+"), rf"\1{_REDACTED}"),
     # JWTs (header.payload.signature)
@@ -113,13 +114,16 @@ def _is_secret_key(key: str) -> bool:
 
 def redact_text(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
     """Scrub credentials, auth headers, and embedded URL secrets from text."""
-    out = text
+    truncated = len(text) > _MAX_REDACT_INPUT_CHARS
+    out = text[:_MAX_REDACT_INPUT_CHARS] if truncated else text
     for secret in extra_secrets:
         if secret and len(secret) >= 6 and secret in out:
             out = out.replace(secret, _REDACTED)
     for pattern, repl in _SECRET_TEXT_PATTERNS:
         out = pattern.sub(repl, out)
-    return out[:_MAX_STRING_CHARS] + "..." if len(out) > _MAX_STRING_CHARS else out
+    if len(out) > _MAX_STRING_CHARS:
+        return out[:_MAX_STRING_CHARS] + "..."
+    return out + "..." if truncated else out
 
 
 def redact_value(value: Any, *, extra_secrets: tuple[str, ...] = (), _depth: int = 0) -> Any:
