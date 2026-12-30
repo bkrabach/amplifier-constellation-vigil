@@ -162,5 +162,16 @@ End with a report that stands on its own: what you found or made, where it is, w
 DREAM = """\
 This is your quiet consolidation pass. Nobody is waiting on it, and nothing you write here is sent to anyone.
 
-Below are journal entries from your recent conversations that looked worth keeping. For each thing that will still matter in a few weeks, write or update a note with mind_note, using the visibility the entry is tagged with unless the content is plainly general. A note tagged "here" belongs to the place its entries came from, so give mind_note that entry's "place" value as place: this pass is in no place of its own, and without it you could read the note only in private sessions with your owner, not in the room it is about. What comes from several places becomes one note for each. Prefer one clear note per subject over many fragments; use mind_recall first to see what you already have, and retire notes that the entries show to be wrong or stale. Use subjects of the form "person:Name", "place:Label" or a short topic. Skip small talk and one-off answers. When you are done, reply with one line saying how many notes you wrote or changed.
+Below are journal entries from your recent conversations that looked worth keeping. Keep what will still matter in a few weeks. Look first with mind_recall at what you already have. When a note already covers the subject, rewrite it instead of adding another: call mind_note with replaces set to its id, or to several ids that overlap, and give the complete updated text. A rewrite keeps the note's visibility and place. Write a new note only when none covers it, using the visibility the entry is tagged with unless the content is plainly general. A new note tagged "here" belongs to the place its entries came from, so give mind_note that entry's "place" value as place: this pass is in no place of its own, and without it you could read the note only in private sessions with your owner, not in the room it is about. What comes from several places becomes one note for each. Retire with mind_forget notes that the entries show to be wrong or stale. Use subjects of the form "person:Name", "place:Label" or a short topic. Skip small talk and one-off answers. When you are done, reply with one line saying how many notes you wrote or changed.
+"""
+
+ROLLUP = """\
+This is your periodic notebook review. Nobody is waiting on it, and nothing you write here is sent to anyone.
+
+Below are notes you already have, those with the same visibility and place side by side. Make the notebook shorter and more useful:
+- Merge notes that say overlapping things: call mind_note with replaces set to all their ids and give the complete merged text.
+- Where several notes show the same pattern or rule, state it once as a short principle, under a subject such as "principle: reporting".
+- Keep concrete details (names, values, commands, dates, exceptions) that the principle alone would lose, in the principle note or in a note of their own. A specific note that says more than any principle could stays as it is.
+
+Only notes with the same visibility and place can be merged. A principle drawn from several places that holds nothing private to any of them may be saved as a new note with visibility "owner". Never retire what you have not carried into another note unless it is wrong or stale. If nothing needs changing, change nothing. When you are done, reply with one line saying what you changed.
 """

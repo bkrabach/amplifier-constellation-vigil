@@ -22,7 +22,7 @@ from typing import Any
 
 from aiohttp import web
 
-from . import __version__, engine
+from . import __version__, engine, schedule
 from .brief import local_now
 from .conductor import STREAM_LIMIT, FrontLink
 from .config import Config, ensure_layout, socket_path_problem
@@ -173,7 +173,10 @@ class Daemon:
             "decisions_24h": {"count": decided["n"], "ok": decided["ok"] or 0, "avg_ms": round(decided["ms"] or 0), "by_purpose": by_purpose,
                               "backends": [b.name for b in self.decider.backends]},
             "last_dream": store.meta_get("last_dream"),
+            "last_dream_check": store.meta_get("last_dream_check"),
+            "last_dream_error": store.meta_get("last_dream_error"),
             "wake_refusals": self._wake_refusals(),
+            "wake_broken": self._wake_broken(),
             "overdue": self._overdue(),
             "telemetry": self.telemetry.snapshot(),
         })
@@ -205,6 +208,38 @@ class Daemon:
             refusals.append({"place": label["place_label"] if label else place, "since": record.get("since"), "last": record.get("last"),
                              "count": record.get("count"), "reason": record.get("reason")})
         return refusals
+
+    def _wake_broken(self) -> list[dict[str, Any]]:
+        """Places that have lost their wake-ups until someone puts the connector right."""
+        return [{"place": place, "since": record.get("since"), "reason": record.get("reason")}
+                for place, record in schedule.broken_wakes(self.store)]
+
+    async def _doctor(self, request: web.Request) -> web.Response:
+        """Health checks, each "ok", "warn" or "fail". Saved connectors are asked now,
+        with a read-only tool list, rather than trusted until something is owed."""
+        if not self._authorized(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        unreachable = await self.mind.check_wakes()
+        checks: list[dict[str, str]] = []
+        broken = self._wake_broken()
+        for item in broken:
+            checks.append({"level": "fail", "check": f"wake-up for {item['place']}: {item['reason']}",
+                           "fix": f"send a message in {item['place']} so its connector hands over a current credential, then run `vigil doctor` again; "
+                                  "if the place is retired, hold it with `vigil wake --hold`"})
+        for item in unreachable:
+            checks.append({"level": "warn", "check": f"wake-up for {item['place']}: {item['reason']}", "fix": "check that the connector is running"})
+        for item in self._wake_refusals():
+            if item["place"] not in {entry["place"] for entry in broken}:
+                checks.append({"level": "warn", "check": f"wake-up for {item['place']}: {item['reason']}", "fix": "see logs/vigil.log; it is asked again on its own"})
+        if not checks:
+            checks.append({"level": "ok", "check": "wake-ups: no connector has turned one away", "fix": ""})
+        error = self.store.meta_get("last_dream_error")
+        if error:
+            checks.append({"level": "fail", "check": f"consolidation did not finish ({error})",
+                           "fix": "see logs/vigil.log, check the background runtime, then run `vigil dream`"})
+        else:
+            checks.append({"level": "ok", "check": f"consolidation: last done {self.store.meta_get('last_dream') or 'never'}", "fix": ""})
+        return web.json_response({"healthy": not any(c["level"] == "fail" for c in checks), "checks": checks})
 
     async def _dream(self, request: web.Request) -> web.Response:
         if not self._authorized(request):
@@ -244,7 +279,6 @@ class Daemon:
             await asyncio.sleep(20)
 
     async def _maybe_dream(self) -> None:
-        from . import schedule
         at = schedule.effective_dream_at(self.config, self.store)
         if at in ("", "off"):
             return
@@ -254,13 +288,12 @@ class Daemon:
         except ValueError:
             return
         today = datetime.date.today().isoformat()
-        if self.store.meta_get("last_dream") == today or (local.hour, local.minute) < (hour, minute):
+        if self.store.meta_get("last_dream_check") == today or (local.hour, local.minute) < (hour, minute):
             return
         if self.links:  # wait for a quiet moment
             return
         result = await self.mind.dream()
-        self.store.meta_set("last_dream", today)
-        if result["entries"]:
+        if result["entries"] or "reviewed" in result or "error" in result:
             log.info("consolidation: %s", result)
 
     # ---- lifecycle -----------------------------------------------------------------
@@ -325,7 +358,8 @@ class Daemon:
             # is not evidence that the runtime opened the mind's own tools.
             app.add_routes(McpServer(github.TOOLS, lambda token: token in self.mind.tokens, self.mind.github_call, github.INSTRUCTIONS,
                                      path=github.PATH, name=github.SERVER, title="GitHub, read only").routes())
-        app.add_routes([web.get("/control/status", self._status), web.post("/control/dream", self._dream)])
+        app.add_routes([web.get("/control/status", self._status), web.post("/control/dream", self._dream),
+                        web.get("/control/doctor", self._doctor)])
         app.add_routes(self.proactive_routes())
         runner = web.AppRunner(app, access_log=None)
         await runner.setup()

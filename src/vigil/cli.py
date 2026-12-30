@@ -301,6 +301,19 @@ def cmd_github(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+def cmd_doctor(args: argparse.Namespace) -> None:
+    report = _control(args, "/control/doctor")
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        for item in report["checks"]:
+            print(f"[{item['level'].upper()}] {item['check']}")
+            if item["fix"]:
+                print(f"       fix: {item['fix']}")
+    if not report["healthy"]:
+        sys.exit(1)
+
+
 def cmd_status(args: argparse.Namespace) -> None:
     import time
 
@@ -330,10 +343,17 @@ def cmd_status(args: argparse.Namespace) -> None:
     print(f"runtime: {runtime['main']} ({runtime['model'] or 'model unknown'}); configured: {', '.join(runtime['configured'])}")
     print(f"attached now: {len(status['attached'])} ({status.get('running_turns', 0)} turn(s) running); turns in 24h: {status['turns_24h']} (quiet wake-ups: {status['quiet_wakes_24h']})")
     print(f"memory: {status['people']} people, {status['notes']} notes, {status['journal']} journal entries; last consolidation: {status['last_dream'] or 'never'}")
+    if status.get("last_dream_error"):
+        print(f"unhealthy: consolidation did not finish ({status['last_dream_error']}). Run `vigil doctor`.")
+    broken = status.get("wake_broken") or []
+    for item in broken:
+        print(f"unhealthy: {item['place']} cannot be woken: {item['reason']}. Run `vigil doctor`.")
     print(f"holding: {status['pending_follow_ups']} follow-up(s); tasks: {status['tasks'] or 'none'}")
     if status.get("sessions_without_tools_24h"):
         print(f"warning: {status['sessions_without_tools_24h']} conversation(s) in 24h where the engine never opened the memory tools (see logs/vigil.log)")
     for refusal in status.get("wake_refusals") or []:
+        if refusal["place"] in {item["place"] for item in broken}:
+            continue
         since = time.strftime("%Y-%m-%d %H:%M", time.localtime(refusal.get("since") or 0))
         print(f"warning: {refusal['place']} has not let a wake-up be set since {since} ({refusal['count']} {'try' if refusal['count'] == 1 else 'tries'}): {refusal['reason']}. What is held for it waits until someone speaks there.")
     for late in status.get("overdue") or []:
@@ -540,6 +560,10 @@ def main() -> None:
     p.add_argument("--json", action="store_true")
     p.add_argument("--wait-idle", type=float, metavar="SECONDS", help="wait up to this long for no turn to be running; exit 3 if one still is")
     p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("doctor", help="check wake-ups and consolidation; exit 1 if something needs putting right")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_doctor)
 
     p = sub.add_parser("self-status", help="update-provider status, without creating an agent session")
     p.add_argument("--json", action="store_true")
