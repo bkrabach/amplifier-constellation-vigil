@@ -301,6 +301,16 @@ def test_a_room_recall_leaves_out_private_messages_heard_in_the_same_place(daemo
     assert recalled(call(daemon, "mind_recall", query="launch")) == set()
 
 
+@pytest.mark.parametrize("name", ["mind_elsewhere", "mind_people", "mind_agenda", "mind_commitment_list", "mind_follow_up"])
+def test_a_consolidation_turn_has_only_the_notebook_tools(daemon, name):
+    """The pass runs as the owner, so these would answer it across rooms."""
+    notebook_of_three(daemon)
+    as_dream(daemon)
+    daemon.mind.dream_scope = DreamScope("here", ROOM)
+    with pytest.raises(ToolError, match="only with your notes"):
+        asyncio.run(daemon.mind.call("dream", name, {}))
+
+
 def test_a_consolidation_turn_retires_only_its_own_notes(daemon):
     notes = notebook_of_three(daemon)
     as_dream(daemon)

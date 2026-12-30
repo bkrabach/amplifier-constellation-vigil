@@ -1780,6 +1780,9 @@ class Mind:
         # The consolidation or review turn this call belongs to, which reads, writes
         # and retires within its one visibility and place.
         turn = self.dream_scope if scene.place == DREAM_PLACE else None
+        # Its scene is the owner's, so every other tool would answer across rooms.
+        if turn and name not in ("mind_recall", "mind_note", "mind_forget"):
+            raise ToolError("This pass works only with your notes: use mind_recall, mind_note or mind_forget.")
         if name == "mind_commitment_save":
             values = dict(args)
             if values.get("audience_scope") == "here":
