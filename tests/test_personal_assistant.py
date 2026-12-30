@@ -802,7 +802,7 @@ def test_mind_schedule_exposes_proactive_config_safely_and_outbox_list_shows_def
             (tick - 480, "monitor", "monitor:workiq-inbox:abc", "owner:monitors", "changed", tick - 481, tick - 480),
         )
         store.meta_set("last_dream", "2026-12-15")
-        store.meta_set("wake_refused:slack:T:C", json.dumps({"count": 2, "reason": "no wake tool", "last": tick - 60}))
+        store.meta_set("wake-refused:slack:T:C", json.dumps({"count": 2, "reason": "no wake tool", "last": tick - 60}))
 
         outbox = Outbox(cfg, store)
         deferred_id = outbox.emit("briefing", "workiq-inbox", "Staged inbox snapshot", untrusted=True)

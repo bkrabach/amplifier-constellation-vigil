@@ -353,6 +353,7 @@ The other direction, the agent noticing what happens in the world while you talk
 | `vigil memory notes` / `journal` / `agenda` / `decisions` | What the agent wrote down, what happened where, what it is holding, and what the decision models answered. |
 | `vigil memory places` / `vigil memory forget` | Where the agent has been, and a way to remove a practice run: `forget --place KEY-PREFIX [--since 2h] [--people]` counts what it would delete; add `--apply` to delete. |
 | `vigil people` | Who the agent knows and which accounts are linked. `vigil people confirm --surface S --handle H` accepts a pending identity claim. |
+| `vigil doctor` | Ask each saved connector for its tools and report lost wake-ups and unfinished consolidation. Exits 1 when something needs putting right; `--json` for scripts. |
 | `vigil dream` | Run the consolidation pass now. It runs nightly at `mind.dream_at`. |
 | `vigil wake` | Show, hold (`--hold PLACE`) or release (`--release PLACE`) wake-ups for a place, with no restart. While held, Vigil asks no connector to bring the agent back there; what it holds for the place stays in its brief. |
 | `vigil engine show` / `apply` | Inspect the engine settings, or re-apply Vigil's settings after an edit. |

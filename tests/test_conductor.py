@@ -1177,7 +1177,7 @@ def test_a_restart_does_not_leave_held_work_waiting_for_someone_to_speak(tmp_pat
             refused = f"wake-refused:{place}"
             record = json.loads(daemon.store.meta_get(refused))
             assert record["count"] == 1 and record["reason"] == "Follow-up unavailable: explicit_stop"
-            assert daemon._wake_refusals() == [{"place": "the Minecraft world", "since": record["since"], "last": record["last"], "count": 1, "reason": record["reason"]}]
+            assert daemon._wake_refusals() == [{"place": "the Minecraft world", "place_key": place, "since": record["since"], "last": record["last"], "count": 1, "reason": record["reason"]}]
             shown = io.StringIO()
             with contextlib.redirect_stdout(shown):
                 await asyncio.to_thread(cmd_status, argparse.Namespace(home=str(config.home), json=False, wait_idle=None))

@@ -19,7 +19,11 @@ from .mcp import ToolError
 from .outbox import Outbox, clock, next_wall
 from .store import Store, now
 
-WAKE_REFUSED_PREFIX = "wake_refused:"
+#: Meta-key prefixes for a place's wake-up health (written by `mind.py`).
+WAKE_REFUSED_PREFIX = "wake-refused:"
+WAKE_BROKEN_PREFIX = "wake-broken:"
+#: The operator's list of held surfaces or place-key prefixes (`vigil wake --hold`).
+WAKE_HOLD_KEY = "wake-hold"
 OVERRIDES_KEY = "schedule_overrides"
 SECTIONS = ("all", "monitors", "attention", "dream", "wakes")
 MIN_MONITOR_INTERVAL_MINUTES = 5
@@ -380,33 +384,58 @@ def _monitor_entries(config: Config, store: Store) -> list[dict[str, Any]]:
     return out
 
 
+def wake_held_place(store: Store, surface: str, place: str) -> bool:
+    """Whether an operator is holding wake-ups for this surface or place."""
+    try:
+        entries = json.loads(store.meta_get(WAKE_HOLD_KEY) or "[]")
+    except ValueError:
+        return False
+    return any(isinstance(entry, str) and entry and (entry == surface or place.startswith(entry)) for entry in entries)
+
+
+def _wake_records(store: Store, prefix: str) -> list[tuple[str, str, dict[str, Any]]]:
+    """(place key, place name, record) for each wake-up record under a prefix. A held
+    place is left out: the operator has already taken it out of service."""
+    found = []
+    for row in store.q("SELECT key, value FROM meta WHERE substr(key,1,?)=?", (len(prefix), prefix)):
+        place = row["key"][len(prefix):]
+        if wake_held_place(store, place.split(":", 1)[0], place):
+            continue
+        try:
+            record = json.loads(row["value"])
+        except ValueError:
+            continue
+        label = store.one("SELECT place_label FROM journal WHERE place=? AND place_label!='' ORDER BY id DESC LIMIT 1", (place,))
+        found.append((place, label["place_label"] if label else place, record))
+    return found
+
+
+def broken_wakes(store: Store) -> list[tuple[str, str, dict[str, Any]]]:
+    """Places that have lost their wake-ups."""
+    return _wake_records(store, WAKE_BROKEN_PREFIX)
+
+
+def refused_wakes(store: Store) -> list[tuple[str, str, dict[str, Any]]]:
+    """Places whose connector will not set a wake-up just now."""
+    return _wake_records(store, WAKE_REFUSED_PREFIX)
+
+
 def _wake_entries(config: Config, store: Store) -> dict[str, Any]:
     pending_follow_ups = store.one("SELECT count(*) AS n FROM thoughts WHERE state='pending'")["n"]
     active_tasks = {
         row["state"]: row["n"]
         for row in store.q("SELECT state, count(*) AS n FROM tasks WHERE state IN ('queued','running') GROUP BY state")
     }
-    refusals: list[dict[str, Any]] = []
-    for row in store.q("SELECT key, value FROM meta WHERE key LIKE ?", (WAKE_REFUSED_PREFIX + "%",)):
-        try:
-            record = json.loads(row["value"])
-        except ValueError:
-            continue
-        place = row["key"][len(WAKE_REFUSED_PREFIX):]
-        label = store.one(
-            "SELECT place_label FROM journal WHERE place=? AND place_label!='' ORDER BY id DESC LIMIT 1",
-            (place,),
-        )
-        refusals.append({
-            "place": label["place_label"] if label else place,
-            "count": record.get("count"),
-            "reason": record.get("reason"),
-            "last": _iso_local(record.get("last"), config.timezone),
-        })
+    broken = [{"place": name, "place_key": key, "reason": record.get("reason"), "since": _iso_local(record.get("since"), config.timezone)}
+              for key, name, record in broken_wakes(store)]
+    refusals = [{"place": name, "place_key": key, "count": record.get("count"), "reason": record.get("reason"),
+                 "last": _iso_local(record.get("last"), config.timezone)}
+                for key, name, record in refused_wakes(store)]
     return {
         "pending_follow_ups": pending_follow_ups,
         "active_tasks": active_tasks,
         "wake_refusals": refusals,
+        "wake_broken": broken,
     }
 
 
@@ -430,6 +459,9 @@ def snapshot(config: Config, store: Store, *, section: str = "all", stamp: float
             "dream_at": effective_dream_at(config, store),
             "last_dream": store.meta_get("last_dream"),
         }
+        for key in ("last_dream_check", "last_dream_error"):
+            if store.meta_get(key):
+                result["dream"][key] = store.meta_get(key)
     if section in ("all", "wakes"):
         result["wakes"] = _wake_entries(config, store)
     return result

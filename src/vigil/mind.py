@@ -19,14 +19,14 @@ import logging
 import re
 import secrets
 import time
-from typing import Any
+from typing import Any, NamedTuple
 
 import aiohttp
 
 from . import bridges, brief, decisions, github, prompts, surfaces
 from .conductor import VIGIL_META, RuntimeProc
 from .mcp import ToolError, call_tool, list_tools
-from .memory import OWNER_WORK_CHARS, Memory, audience_fits, clip, owner_work_seen
+from .memory import OWNER_WORK_CHARS, VISIBILITIES, Memory, audience_fits, clip, owner_work_seen
 from .store import now
 from .surfaces import Scene
 from .personal_tools import TOOLS as PERSONAL_TOOLS
@@ -58,8 +58,8 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "mind_note",
-        "description": "Write a lasting note to your notebook: who someone is, a preference, a decision and its reason, a commitment, a lesson. Subject is 'person:Name', 'place:Label' or a short topic. Visibility: 'here' keeps it to this place (the default), 'anywhere' lets you recall it in any room and suits only things the person would be comfortable having known anywhere, 'owner' keeps it to private sessions with your owner.",
-        "inputSchema": {"type": "object", "properties": {"subject": {"type": "string"}, "note": {"type": "string"}, "visibility": {"type": "string", "enum": ["here", "anywhere", "owner"]}, "place": {"type": "string", "description": "Only during consolidation: the place key an entry came from."}}, "required": ["subject", "note"], "additionalProperties": False},
+        "description": "Write or rewrite a lasting note in your notebook: who someone is, a preference, a decision and its reason, a commitment, a lesson. Subject is 'person:Name', 'place:Label' or a short topic. Visibility: 'here' keeps it to this place (the default), 'anywhere' lets you recall it in any room and suits only things the person would be comfortable having known anywhere, 'owner' keeps it to private sessions with your owner. To update or merge what you already have, pass replaces instead of adding another note.",
+        "inputSchema": {"type": "object", "properties": {"subject": {"type": "string"}, "note": {"type": "string"}, "visibility": {"type": "string", "enum": ["here", "anywhere", "owner"]}, "place": {"type": "string", "description": "Only during consolidation: the place key an entry came from."}, "replaces": {"type": "array", "items": {"type": "integer"}, "description": "Ids (from mind_recall) of existing notes this one replaces, such as [12] or [12, 15]. They are archived and this note takes their place. They must share visibility and place, which this note keeps; give visibility when theirs is 'anywhere'."}}, "required": ["subject", "note"], "additionalProperties": False},
         "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
     },
     {
@@ -245,17 +245,46 @@ WAKE_GRACE = 900.0
 #: Where an operator's holds are kept: a JSON list of surface names or place-key
 #: prefixes. It is read on every decision, so `vigil wake --hold` and `--release` take
 #: effect on a running daemon without a restart.
-WAKE_HOLD = "wake-hold"
+WAKE_HOLD = schedule.WAKE_HOLD_KEY
 #: What is kept about a place whose connector will not set a wake-up: since when, how
 #: many times in a row, and what it answered. `vigil status` shows it, because nothing
 #: else does. On a live agent a game refused every wake-up for 28 hours, after a turn
 #: rejected before it reached Vigil left effects unsettled there, and only a log line
 #: repeated every five minutes said so.
-WAKE_REFUSED = "wake-refused:"
+WAKE_REFUSED = schedule.WAKE_REFUSED_PREFIX
+#: What is kept about a place that has lost its wake-ups: the connector turned Vigil's
+#: credential away, or stopped offering its wake tool. A refusal is dropped when nothing
+#: is owed; this stays until a probe finds the tool again or a wake-up is accepted, so an
+#: expired grant is not reported as healthy just because nothing is waiting today.
+WAKE_BROKEN = schedule.WAKE_BROKEN_PREFIX
+#: Journal entries given to the main model in one consolidation turn, and the turns one
+#: run may take. What does not fit stays pending for the next run.
+DREAM_BATCH, DREAM_BATCHES = 40, 5
+#: Notes shown to the main model in one turn of the periodic notebook review, and the
+#: turns one run may take. The next run goes on from where this one stopped.
+ROLLUP_BATCH, ROLLUP_TURNS = 60, 5
+
+
+class DreamScope(NamedTuple):
+    """What one consolidation or review turn works from. Each turn has a single
+    visibility and place, so that what is private to one is never written to another."""
+    visibility: str
+    place: str  # only for "here"
+    review: bool = False
 
 
 class WakeRefused(RuntimeError):
     """The connector answered, and the answer was no. Its words are the message."""
+
+
+NO_WAKE_TOOL = "the connector no longer offers its wake tool"
+
+
+def credential_refused(error: Exception) -> str | None:
+    """What to record when a connector turned Vigil's credential away, else None. Only
+    the status is kept: a transport error can name the connector's address."""
+    found = re.search(r"HTTP 40[13]", str(error))
+    return f"the connector answered {found.group(0)}" if found else None
 
 
 def refusal_words(result: dict[str, Any]) -> str:
@@ -304,11 +333,10 @@ def wake_held(store: Any, scene: Scene) -> bool:
     """Whether an operator is holding wake-ups for this place: while something else is
     being repaired there, say. Nothing is asked of the connector for it by any path.
     What the agent holds for the place stays held, and stays in its brief."""
-    try:
-        entries = json.loads(store.meta_get(WAKE_HOLD) or "[]")
-    except ValueError:
-        return False
-    return any(isinstance(entry, str) and entry and (entry == scene.surface or (scene.place or "").startswith(entry)) for entry in entries)
+    place = scene.place or ""
+    if scene.surface == "direct" and place == "direct" and scene.session:
+        place = f"direct:{scene.session}"  # the key `vigil status` shows, as `_wake_place` makes it
+    return schedule.wake_held_place(store, scene.surface, place)
 
 
 class Turn:
@@ -392,6 +420,9 @@ class Turn:
 
 
 class Mind:
+    #: Set while a consolidation or review turn runs (see `DreamScope`).
+    dream_scope: DreamScope | None = None
+
     def __init__(self, daemon: Any):
         self.daemon = daemon
         self.config = daemon.config
@@ -429,6 +460,7 @@ class Mind:
         self.bridge = bridges.load(self.config)
         self._http: aiohttp.ClientSession | None = None
         self._task_lock = asyncio.Lock()
+        self._dream_lock = asyncio.Lock()
         #: The agent's read access to GitHub, when its owner has switched it on.
         self.github = github.GitHub(self.config, self.store, lambda: self.http) if github.enabled(self.config) else None
 
@@ -1239,10 +1271,11 @@ class Mind:
         spec = WAKE_TOOLS.get(scene.surface)
         if spec is None or not spec[2]:
             return
-        if scene.surface == "slack" and not self._slack_tendable(scene):
-            return
         server = next((s for s in self.servers.get(sid) or [] if str(s.get("name", "")).startswith(spec[0]) and s.get("url")), None)
         if server is None:
+            return
+        if scene.surface == "slack" and not self._slack_tendable(scene):
+            await self._recheck_grant(sid, scene, server)
             return
         preferred = WAKE_NOW.get(scene.surface)
         wake_place = self._wake_place(sid, scene)
@@ -1266,10 +1299,17 @@ class Mind:
                 self.wake_offered[offer_key] = (offered, now())
                 if hasattr(self, "wake_probe_failed"):
                     self.wake_probe_failed.pop(offer_key, None)
+                if offered and (scene.surface != "slack" or offered == preferred):
+                    self._grant_confirmed(wake_place)
+                elif offered and self._had_wake_now(wake_place):
+                    self._wake_broken(wake_place, NO_WAKE_TOOL)
                 if not offered:
                     self._wake_gone(wake_place)  # the server answered, and no such tool is enabled on it
             except Exception as error:
                 log.info("could not ask %s for its tools: %s", scene.surface, error)
+                turned_away = credential_refused(error)
+                if turned_away:
+                    self._wake_broken(wake_place, turned_away)
                 if hasattr(self, "wake_probe_failed"):
                     self.wake_probe_failed[offer_key] = now()
         can_remember = offered and (scene.surface != "slack" or offered == preferred)
@@ -1285,12 +1325,95 @@ class Mind:
         a tool that was not there, with a warning in `vigil status` that never cleared."""
         if place in self._saved_wakes() or self.store.meta_get(WAKE_REFUSED + place) is not None:
             log.info("%s no longer has a wake tool; what is held for it waits for the next message there", place)
+        # A game connector may drop its reminder tool in an update; Slack's wake tool
+        # goes away when its grant lapses, which someone has to put right.
+        if self._had_wake_now(place) and place.startswith("slack"):
+            self._wake_broken(place, NO_WAKE_TOOL)
+        elif not place.startswith("slack"):
+            self._wake_broken(place, None)
         self._forget_wake(place)
         self._wake_refused(place, None)
         self.store.meta_set(f"wake:{place}", "0")
         self.store.meta_set(f"wake-ids:{place}", "[]")
         # What was asked of a `WAKE_NOW` tool stays: if the tool returns, an id whose
         # outcome is unknown must be asked about again, not replaced.
+
+    def _had_wake_now(self, place: str) -> bool:
+        """Whether a Slack place was kept as one that `wake` could bring back."""
+        saved = self._saved_wakes().get(place) or {}
+        return saved.get("surface") == "slack" and saved.get("tool") == WAKE_NOW["slack"]
+
+    def _wake_broken(self, place: str, reason: str | None) -> None:
+        """Keep the record that a place has lost its wake-ups (see `WAKE_BROKEN`), or
+        with no reason drop it. A direct chat is not recorded: it may never be opened
+        again, and nothing could then clear the record."""
+        if reason is not None and place.startswith("direct:"):
+            return
+        key = WAKE_BROKEN + place
+        kept = self.store.meta_get(key)
+        if reason is None:
+            if kept is not None:
+                self.store.run("DELETE FROM meta WHERE key=?", (key,))
+            return
+        try:
+            since = json.loads(kept or "{}").get("since")
+        except (ValueError, AttributeError):
+            since = None
+        self.store.meta_set(key, json.dumps({"since": since or now(), "last": now(), "reason": reason}))
+
+    def _grant_confirmed(self, place: str) -> None:
+        """A connector let Vigil in and listed its wake tool: the place is no longer
+        lost, and a refusal that was only about the credential is over."""
+        self._wake_broken(place, None)
+        if self._credential_record(WAKE_REFUSED + place):
+            self._wake_refused(place, None)
+
+    def _credential_record(self, key: str) -> bool:
+        """Whether a wake-up record says the connector turned Vigil's credential away."""
+        return bool(re.search(r"HTTP 40[13]", self.store.meta_get(key) or ""))
+
+    async def _recheck_grant(self, sid: str, scene: Scene, server: dict[str, Any]) -> None:
+        """A thread or another person's DM is never kept for later, so `vigil doctor`
+        cannot ask it, and nothing may be owed there again to prove the credential
+        good. Where it was turned away, ask at the place's next turn."""
+        place = self._wake_place(sid, scene)
+        if not (self._credential_record(WAKE_BROKEN + place) or self._credential_record(WAKE_REFUSED + place)):
+            return
+        try:
+            listed = await list_tools(self.http, server, timeout=3.0)
+        except Exception as error:
+            log.info("could not ask %s for its tools: %s", scene.surface, error)
+            return
+        if WAKE_TOOLS[scene.surface][1] in listed:
+            # Only what the credential explains: this scene's tool says nothing about `wake`.
+            if self._credential_record(WAKE_BROKEN + place):
+                self._wake_broken(place, None)
+            if self._credential_record(WAKE_REFUSED + place):
+                self._wake_refused(place, None)
+
+    async def check_wakes(self) -> list[dict[str, str]]:
+        """Ask every saved connector for its tools now, so that a lapsed credential is
+        found before something is owed there. Returns the places that did not answer."""
+        unreachable = []
+        for place, saved in list(self._saved_wakes().items()):
+            server, tool = saved.get("server"), str(saved.get("tool") or "")
+            surface = str(saved.get("surface") or "")
+            if not server or not tool or schedule.wake_held_place(self.store, surface, place):
+                continue
+            try:
+                listed = await list_tools(self.http, server, timeout=3.0)
+            except Exception as error:
+                turned_away = credential_refused(error)
+                if turned_away and surface != "direct":
+                    self._wake_broken(place, turned_away)
+                else:
+                    unreachable.append({"place_key": place, "reason": turned_away or f"the connector could not be reached ({type(error).__name__})"})
+                continue
+            if tool in listed:
+                self._grant_confirmed(place)
+            elif tool == WAKE_NOW.get("slack") and saved.get("surface") == "slack":
+                self._wake_broken(place, NO_WAKE_TOOL)
+        return unreachable
 
     async def _arm_wake(self, sid: str, scene: Scene, turn: Turn | None, outside: bool = False, tending: bool = False) -> bool:
         """Ask the experience to give this conversation another turn when something
@@ -1376,6 +1499,7 @@ class Mind:
             if tool == "requested_return_schedule":
                 self._record_armed_wake_id(wake_place, wake_id)
             self._wake_refused(wake_place, None)
+            self._wake_broken(wake_place, None)
             return True
         except Exception as error:
             # Only a refusal's own words are kept. A transport error can name the
@@ -1389,6 +1513,7 @@ class Mind:
             if "HTTP 401" in str(error) or "HTTP 403" in str(error):
                 # The connector's credential changed. The descriptor this session was given
                 # is no use until the connector loads the session again with a new one.
+                self._wake_broken(wake_place, reason)
                 self._forget_wake(wake_place)
                 self.wake_offered[self._wake_offer_key(server, scene, sid)] = ("", now())
             elif tending:
@@ -1560,6 +1685,7 @@ class Mind:
             if http and http.group(0) in ("HTTP 401", "HTTP 403"):
                 # The connector's credential changed. The descriptor this session was given
                 # is no use until the connector loads the session again with a new one.
+                self._wake_broken(scene.place, reason)
                 self._forget_wake(scene.place)
                 self.wake_offered[self._wake_offer_key(server, scene)] = ("", now())
         if self._wake_asked(scene.place).get("id") != ident:
@@ -1567,6 +1693,7 @@ class Mind:
         if answer == "queued":
             self._wake_record(scene.place, {**record, "state": "queued", "again": now() + (1800 if repeat and state == "queued" else WAKE_GRACE)})
             self._wake_refused(scene.place, None)
+            self._wake_broken(scene.place, None)
             return True
         self._wake_record(scene.place, {**record, "state": answer})
         count = self._wake_refused(scene.place, reason or "refused")
@@ -1650,6 +1777,12 @@ class Mind:
         if not sid or scene is None:
             raise ToolError("There is no active turn for this session.")
         memory = self.memory
+        # The consolidation or review turn this call belongs to, which reads, writes
+        # and retires within its one visibility and place.
+        turn = self.dream_scope if scene.place == DREAM_PLACE else None
+        # Its scene is the owner's, so every other tool would answer across rooms.
+        if turn and name not in ("mind_recall", "mind_note", "mind_forget"):
+            raise ToolError("This pass works only with your notes: use mind_recall, mind_note or mind_forget.")
         if name == "mind_commitment_save":
             values = dict(args)
             if values.get("audience_scope") == "here":
@@ -1692,7 +1825,8 @@ class Mind:
                                     options=args.get("options"), dedup="mind:" + key)
                 return {"id": ident, "state": "staged", "delivered": False}
         if name == "mind_recall":
-            hits = memory.search(scene, str(args.get("query") or ""), int(args.get("limit") or 6))
+            hits = memory.search(scene, str(args.get("query") or ""), int(args.get("limit") or 6),
+                                 only=(turn.visibility, turn.place) if turn else None)
             if not hits:
                 # Asked about a test workspace, a live agent guessed at reasons for finding nothing.
                 apart = " What you did in places your owner marked as practice (a test workspace, a scratch world) is kept apart on purpose: you recall it there, or when your owner asks you in private." if memory.practice_kept_apart(scene) and scene.audience != "owner" else ""
@@ -1700,7 +1834,11 @@ class Mind:
             lines = []
             for hit in hits:
                 if hit["kind"] == "note":
-                    lines.append(f"note #{hit['id']} [{hit['subject']}] ({brief.ago(hit['ts'])}): {hit['text']}")
+                    kept = ""
+                    if scene.place == DREAM_PLACE:  # a rewrite has to know what it is merging
+                        row = self.store.one("SELECT visibility, place FROM notes WHERE id=?", (hit["id"],))
+                        kept = f", {row['visibility']}" + (f" at {row['place']}" if row["visibility"] == "here" else "")
+                    lines.append(f"note #{hit['id']} [{hit['subject']}] ({brief.ago(hit['ts'])}{kept}): {hit['text']}")
                 else:
                     origin = f" (another shared space; {hit['with']} was there, others here may not have seen it)" if hit.get("elsewhere") and scene.audience != "owner" else ""
                     lines.append(f"journal, {brief.ago(hit['ts'])}, {hit['where']}{origin}: {hit['who'] or 'someone'} said \"{hit['heard']}\" / you said \"{hit['said']}\"")
@@ -1712,6 +1850,19 @@ class Mind:
             target = scene
             place = str(args.get("place") or "")
             visibility = str(args.get("visibility") or "here")
+            if visibility not in VISIBILITIES:
+                visibility = "here"
+            replaces = args.get("replaces")
+            if replaces is not None:
+                # Strictly: `int` would read "12" as notes 1 and 2, and True as note 1.
+                if not isinstance(replaces, list) or not replaces or not all(type(i) is int and i > 0 for i in replaces):
+                    raise ToolError("replaces must be a list of note ids (positive integers), such as replaces=[12]. Nothing was changed.")
+                try:
+                    note_id = memory.note_rewrite(scene, replaces, subject, text, str(args.get("visibility") or ""),
+                                                  only=(turn.visibility, turn.place) if turn else None)
+                except ValueError as error:
+                    raise ToolError(str(error)) from None
+                return f"Saved as note #{note_id}, replacing {', '.join(f'#{i}' for i in dict.fromkeys(replaces))}."
             if place and scene.surface == "background" and scene.audience == "owner":
                 target = self._scene_for_place(sid, place)
             elif scene.place == DREAM_PLACE and visibility == "here":
@@ -1722,10 +1873,22 @@ class Mind:
                 raise ToolError(
                     'In this pass "here" needs the place the note belongs to: add place, with the "place" value of the entries it came from.'
                     f'{known} Saved without it, the note could be read only in private sessions with your owner; if that is what you mean, use visibility "owner".')
+            if turn:
+                if visibility == "here" and target.audience == "owner":
+                    visibility = "owner"
+                # Narrower than the turn's own is fine. "Anywhere" is for what a
+                # consolidation finds plainly general, not for a room's notes under review.
+                wider = visibility == "anywhere" and not turn.review
+                if visibility != "owner" and not wider and (visibility, place if visibility == "here" else "") != (turn.visibility, turn.place):
+                    raise ToolError(f"This turn works from {turn.visibility} notes{' of place ' + turn.place if turn.place else ''} only. "
+                                    "Write the new note with that visibility and place, or with visibility \"owner\".")
             note_id = memory.note_add(target, subject, text, visibility)
             return f"Saved as note #{note_id}."
         if name == "mind_forget":
-            return "Retired." if memory.note_archive(scene, int(args.get("note_id") or 0)) else "No such note is readable here."
+            ident = int(args.get("note_id") or 0)
+            if turn and memory.note_scope(ident) != (turn.visibility, turn.place):
+                raise ToolError("That note does not have the visibility and place of what this turn is working from. Leave it as it is.")
+            return "Retired." if memory.note_archive(scene, ident) else "No such note is readable here."
         if name == "mind_people":
             wanted = str(args.get("name") or "")
             return self._people(scene, "" if wanted.lower() in ("here", "everyone", "all") else wanted)
@@ -1937,16 +2100,50 @@ class Mind:
                                 now(), "here", task["person"], data={"task": task_id})
 
     async def dream(self) -> dict[str, Any]:
-        """Consolidate recent journal entries into notes. A decision model first picks
-        the entries worth the main model's attention, in one batched request."""
-        rows = self.store.q("SELECT * FROM journal WHERE consolidated=0 AND COALESCE(mode,'')!='overheard' AND ts>? AND (heard!='' OR said!='') ORDER BY ts LIMIT 96", (now() - 3 * 86400,))
-        if not rows:
-            return {"entries": 0, "kept": 0}
-        kept = []
+        """Consolidate journal entries into notes and, every so often, review the notes.
+
+        `last_dream` says when the main model last did that work and finished;
+        `last_dream_check` only says when the pass last looked."""
+        async with self._dream_lock:
+            today = datetime.date.today().isoformat()
+            self.store.meta_set("last_dream_check", today)
+            result: dict[str, Any] = {"entries": 0, "kept": 0}
+            worked: list[bool] = []
+            try:
+                await self._consolidate(result, worked)
+                reviewed = await self._rollup()
+                if reviewed:
+                    result["reviewed"] = reviewed
+                    worked.append(True)
+            except Exception as failure:
+                log.warning("consolidation failed: %s", failure)
+                # Only the kind of failure is kept: its words can name an address.
+                result["error"] = str(failure) if isinstance(failure, PassUnfinished) else type(failure).__name__
+                self.store.meta_set("last_dream_error", f"{today}: {result['error']}")
+            else:
+                self.store.run("DELETE FROM meta WHERE key='last_dream_error'")
+                if worked:
+                    self.store.meta_set("last_dream", today)
+            return result
+
+    def _consolidated(self, rows: list[Any]) -> None:
+        for start in range(0, len(rows), 400):
+            chunk = rows[start:start + 400]
+            self.store.run(f"UPDATE journal SET consolidated=1 WHERE id IN ({','.join('?' * len(chunk))})", [r["id"] for r in chunk])
+
+    async def _consolidate(self, result: dict[str, Any], worked: list[bool]) -> None:
+        """A decision model first picks the entries worth the main model's attention;
+        those are then given to it in batches. An entry is marked consolidated only
+        once it has been passed over, or the turn that was given it has finished."""
+        # Entries already picked wait as long as it takes; unpicked ones age out.
+        rows = self.store.q("SELECT * FROM journal WHERE consolidated=0 AND COALESCE(mode,'')!='overheard' AND (ts>? OR salience>=0.5) "
+                            "AND (heard!='' OR said!='') ORDER BY ts", (now() - 3 * 86400,))
+        result["entries"] = len(rows)
+        scores = {r["id"]: r["salience"] for r in rows if r["salience"] is not None}
         # Practice stays in practice: nothing from a rehearsal place becomes a lasting note.
-        scored = [r for r in rows if not self.memory.is_rehearsal(r["place"])]
-        for start in range(0, len(scored), 24):
-            chunk = scored[start:start + 24]
+        unscored = [r for r in rows if r["id"] not in scores and not self.memory.is_rehearsal(r["place"])]
+        for start in range(0, len(unscored), 24):
+            chunk = unscored[start:start + 24]
             state = {"entries": [{"index": i, "who": r["actor_name"], "heard": clip(r["heard"], 260), "agent_said": clip(r["said"], 260)} for i, r in enumerate(chunk)]}
             answers = (
                 await self.decider.ask(
@@ -1962,21 +2159,84 @@ class Mind:
                 else:
                     score = 0.6 if len(row["heard"] or "") + len(row["said"] or "") > 240 else 0.2
                 self.store.run("UPDATE journal SET salience=? WHERE id=?", (score, row["id"]))
-                if score >= 0.5 and row["audience"] != "dm":
-                    kept.append(row)
-        if kept:
+                scores[row["id"]] = score
+        kept, passed = [], []
+        for row in rows:
+            wanted = scores.get(row["id"], 0) >= 0.5 and row["audience"] != "dm" and not self.memory.is_rehearsal(row["place"])
+            (kept if wanted else passed).append(row)
+        self._consolidated(passed)
+        result["kept"] = len(kept)
+        # One visibility and place to a turn (see `DreamScope`), oldest waiting first.
+        scopes: dict[DreamScope, list[Any]] = {}
+        for row in kept:
+            scope = DreamScope("owner", "") if row["audience"] == "owner" else DreamScope("here", row["place"] or "")
+            scopes.setdefault(scope, []).append(row)
+        batches = [(scope, group[start:start + DREAM_BATCH]) for scope, group in scopes.items() for start in range(0, len(group), DREAM_BATCH)]
+        owed = len(kept)
+        for scope, batch in batches[:DREAM_BATCHES]:
+            result["pending"] = owed  # still owed if this turn fails
             entries = [{"place": r["place"], "where": r["place_label"], "visibility": "owner" if r["audience"] == "owner" else "here",
                         "when": datetime.datetime.fromtimestamp(r["ts"]).strftime("%Y-%m-%d %H:%M"), "who": r["actor_name"],
-                        "heard": clip(r["heard"], 900), "you_said": clip(r["said"], 900)} for r in kept[:40]]
-            scene = Scene(session="dream", surface="background", place=DREAM_PLACE, place_label="your consolidation pass", audience="owner", actor_person="owner")
-            self.dream_places = list(dict.fromkeys(entry["place"] for entry in entries if entry["visibility"] == "here" and entry["place"]))
-            try:
-                await self.home.run(scene, prompts.DREAM + "\n" + json.dumps(entries, ensure_ascii=False, indent=1), self.config.background_runtime)
-            finally:
-                self.dream_places = []
-        self.store.run(f"UPDATE journal SET consolidated=1 WHERE id IN ({','.join('?' * len(rows))})", [r["id"] for r in rows])
-        self.store.meta_set("last_dream", datetime.date.today().isoformat())
-        return {"entries": len(rows), "kept": len(kept)}
+                        "heard": clip(r["heard"], 900), "you_said": clip(r["said"], 900)} for r in batch]
+            await self._dream_turn(prompts.DREAM, entries, scope)
+            self._consolidated(batch)
+            worked.append(True)
+            owed -= len(batch)
+        if owed:
+            result["pending"] = owed
+        else:
+            result.pop("pending", None)
+
+    async def _rollup(self) -> int:
+        """Every `mind.rollup_days`, give the main model its own notes to merge and to
+        draw principles from, one visibility and place to a turn. A notebook too big
+        for one run is gone on with in the next. Returns how many notes it was shown."""
+        days = float(self.config.mind("rollup_days", 7))
+        if days <= 0:
+            return 0
+        cursor = json.loads(self.store.meta_get("rollup_cursor") or "null")
+        if cursor is None and now() - float(self.store.meta_get("last_rollup") or 0) < days * 86400:
+            return 0
+
+        def key(note: dict[str, Any]) -> list[Any]:
+            return [note["visibility"], note["place"], note["subject"].lower(), note["id"]]
+
+        notes = self.memory.notes_to_review(self._dream_scene())
+        if cursor is None:
+            if not notes:
+                return 0
+            # What this review itself writes waits for the next one.
+            cursor = {"upto": max(n["id"] for n in notes), "after": []}
+        notes = [n for n in notes if n["id"] <= cursor["upto"] and key(n) > cursor["after"]]
+        shown = turns = 0
+        while notes and turns < ROLLUP_TURNS:
+            scope = DreamScope(notes[0]["visibility"], notes[0]["place"], review=True)
+            batch = [n for n in notes[:ROLLUP_BATCH] if (n["visibility"], n["place"]) == (scope.visibility, scope.place)]
+            if len(batch) > 1:  # one left over has nothing to merge with
+                await self._dream_turn(prompts.ROLLUP, batch, scope)
+                shown, turns = shown + len(batch), turns + 1
+            cursor["after"], notes = key(batch[-1]), notes[len(batch):]
+            self.store.meta_set("rollup_cursor", json.dumps(cursor))
+        if not notes:
+            self.store.run("DELETE FROM meta WHERE key='rollup_cursor'")
+            self.store.meta_set("last_rollup", str(now()))
+        return shown
+
+    def _dream_scene(self) -> Scene:
+        return Scene(session="dream", surface="background", place=DREAM_PLACE, place_label="your consolidation pass", audience="owner", actor_person="owner")
+
+    async def _dream_turn(self, prompt: str, items: list[dict[str, Any]], scope: DreamScope) -> None:
+        self.dream_scope, self.dream_places = scope, [scope.place] if scope.place else []
+        try:
+            _, stop = await self.home.run(self._dream_scene(), prompt + "\n" + json.dumps(items, ensure_ascii=False, indent=1), self.config.background_runtime)
+        finally:
+            self.dream_scope, self.dream_places = None, []
+        if stop != "end_turn":
+            raise PassUnfinished(f"the turn ended with {stop or 'no reason'}")
+
+
+class PassUnfinished(RuntimeError):
+    """A consolidation turn that did not finish: what it was given is still owed."""
 
 
 class Home:

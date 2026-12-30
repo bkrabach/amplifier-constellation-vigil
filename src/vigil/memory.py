@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 import uuid
 from itertools import zip_longest
 from typing import Any
@@ -39,6 +40,7 @@ log = logging.getLogger("vigil.memory")
 TRUST = {"os": 3, "conversations": 3, "companion": 3, "slack": 2, "minecraft": 1, "direct": 0}
 
 VISIBILITIES = ("here", "anywhere", "owner")
+NOTE_CHARS = 4000  # the most a note holds
 SCOPES = ("here", "person", "owner")
 
 
@@ -441,7 +443,7 @@ class Memory:
             person = self.find_person(subject.split(":", 1)[1])
         note_id = self.store.run(
             "INSERT INTO notes(ts,subject,text,visibility,place,audience,person,source_session,people) VALUES(?,?,?,?,?,?,?,?,?)",
-            (now(), subject.strip()[:120], text.strip()[:4000], visibility, scene.place, scene.audience, person, scene.session,
+            (now(), subject.strip()[:120], text.strip()[:NOTE_CHARS], visibility, scene.place, scene.audience, person, scene.session,
              json.dumps(sorted(set(scene.people.values())))),
         )
         self.store.run("INSERT INTO notes_fts(rowid,subject,text) VALUES(?,?,?)", (note_id, subject, text))
@@ -455,6 +457,77 @@ class Memory:
         self.store.run("UPDATE notes SET archived=1 WHERE id=?", (note_id,))
         self.store.run("DELETE FROM notes_fts WHERE rowid=?", (note_id,))
         return True
+
+    def note_scope(self, note_id: int) -> tuple[str, str] | None:
+        """(visibility, place) of a note, the place only where it limits who reads it."""
+        row = self.store.one("SELECT visibility, place FROM notes WHERE id=?", (note_id,))
+        return (row["visibility"], (row["place"] or "") if row["visibility"] == "here" else "") if row else None
+
+    def note_rewrite(self, scene: Scene, ids: list[int], subject: str, text: str, visibility: str = "",
+                     only: tuple[str, str] | None = None) -> int:
+        """Write one new note in place of these and archive them all, so what they said
+        is kept. The new note has their visibility and place, so all must share them,
+        and it never travels with more people than every one of them did. ``only`` is
+        the (visibility, place) a consolidation or review turn is working from. Raises
+        ValueError, having changed nothing, when this cannot be done."""
+        ids = list(dict.fromkeys(ids))
+        text = text.strip()
+        if len(text) > NOTE_CHARS:
+            raise ValueError(f"A note holds at most {NOTE_CHARS} characters and this one has {len(text)}. Nothing was changed: shorten it, or keep the details in a note of their own.")
+        where, args = self._note_filter(scene)
+        rows = []
+        for note_id in ids:
+            row = self.store.one(f"SELECT id,place,audience,people FROM notes WHERE id=? AND {where}", (note_id, *args))
+            if not row:
+                raise ValueError(f"No note #{note_id} is readable here.")
+            rows.append(row)
+        scope = self.note_scope(ids[0])
+        if any(self.note_scope(note_id) != scope for note_id in ids):
+            raise ValueError("Only notes with the same visibility and place can be merged. Merge each set on its own, or write a new note.")
+        kept, place = scope
+        if only is not None and scope != only:
+            raise ValueError(f"Note #{ids[0]} does not have the visibility and place of what this turn is working from. Leave it as it is and write a new note.")
+        if visibility == "here" and kept == "owner" and scene.audience == "owner":
+            visibility = "owner"  # as `note_add` reads "here" in an owner-private scene
+        if visibility and visibility != kept:
+            raise ValueError(f"Note #{ids[0]} has visibility {kept}, which a rewrite keeps. Write a new note to change who can read it.")
+        # Saying nothing must not send this talk everywhere.
+        if kept == "anywhere" and visibility != "anywhere":
+            raise ValueError(f"Note #{ids[0]} can be recalled anywhere, and a rewrite keeps that. Give visibility anywhere if the new text may be, or write a new note.")
+        # From a conversation, a room's note is rewritten only in that room: anywhere
+        # else would carry this talk into it. The consolidation pass is in no room.
+        if kept == "here" and scene.surface != "background" and place != (scene.place or ""):
+            raise ValueError("That note belongs to another place. Write a new note here, or leave it to the consolidation pass.")
+        people = set(scene.people.values())
+        for row in rows:
+            people &= set(json.loads(row["people"] or "[]"))
+        # The narrowest audience of the sources: a private message's note stays one.
+        source = min(rows, key=lambda row: {"dm": 0, "owner": 1}.get(row["audience"], 2))
+        person = self.find_person(subject.split(":", 1)[1]) if subject.lower().startswith("person:") else None
+        marks = ",".join("?" * len(ids))
+        with self.store.atomic():
+            note_id = self.store.run(
+                "INSERT INTO notes(ts,subject,text,visibility,place,audience,person,source_session,people) VALUES(?,?,?,?,?,?,?,?,?)",
+                (now(), subject.strip()[:120], text, kept, source["place"], source["audience"], person, scene.session,
+                 json.dumps(sorted(people))),
+            )
+            self.store.run("INSERT INTO notes_fts(rowid,subject,text) VALUES(?,?,?)", (note_id, subject, text))
+            self.store.run(f"UPDATE notes SET archived=1 WHERE id IN ({marks})", ids)
+            self.store.run(f"DELETE FROM notes_fts WHERE rowid IN ({marks})", ids)
+        return note_id
+
+    def notes_to_review(self, scene: Scene) -> list[dict[str, Any]]:
+        """The notes that have at least one other they could be merged with, in the
+        order of a review: by visibility and place, then subject."""
+        where, args = self._note_filter(scene)
+        groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for row in self.store.q(f"SELECT id,ts,subject,text,visibility,place FROM notes WHERE {where}", args):
+            place = (row["place"] or "") if row["visibility"] == "here" else ""
+            groups.setdefault((row["visibility"], place), []).append(
+                {"id": row["id"], "subject": row["subject"], "note": row["text"], "visibility": row["visibility"],
+                 "place": place, "saved": time.strftime("%Y-%m-%d", time.localtime(row["ts"]))})
+        return [note for key in sorted(groups) if len(groups[key]) > 1
+                for note in sorted(groups[key], key=lambda n: (n["subject"].lower(), n["id"]))]
 
     def _note_filter(self, scene: Scene, asked: bool = False) -> tuple[str, list[Any]]:
         """``asked`` marks an explicit lookup. The owner, asking in private, may look up
@@ -523,6 +596,19 @@ class Memory:
         shared, args = self._overlap(scene)
         return f"(place=? OR ({shared} AND {guard}))", [scene.place, *args, *guard_args]
 
+    def _scope_filters(self, visibility: str, place: str) -> list[tuple[str, list[Any]]]:
+        """What a consolidation or review turn may look up, for notes and then the
+        journal: its own visibility and place, and notes recallable anywhere. Never a
+        private message, and nothing from a rehearsal place."""
+        guard, guard_args = self._outside_rehearsal(Scene(session="", place=place))
+        own = {"owner": ("audience='owner'", []), "here": ("place=? AND audience NOT IN ('owner','dm')", [place])}
+        journal, args = own.get(visibility, ("0", []))
+        return [
+            (f"archived=0 AND audience!='dm' AND {guard} AND (visibility='anywhere' OR (visibility=? AND (visibility!='here' OR place=?)))",
+             [*guard_args, visibility, place]),
+            (f"{journal} AND {guard}", [*args, *guard_args]),
+        ]
+
     def last_here(self, scene: Scene) -> dict[str, Any] | None:
         row = self.store.one("SELECT ts, heard, said FROM journal WHERE place=? AND COALESCE(mode,'')!='overheard' ORDER BY ts DESC LIMIT 1", (scene.place,))
         return dict(row) if row else None
@@ -550,7 +636,8 @@ class Memory:
         )
         return [dict(r) | {"with": self.who_was_there(scene, r["people"])} for r in rows]
 
-    def search(self, scene: Scene, query: str, limit: int = 6, asked: bool = True) -> list[dict[str, Any]]:
+    def search(self, scene: Scene, query: str, limit: int = 6, asked: bool = True,
+               only: tuple[str, str] | None = None) -> list[dict[str, Any]]:
         """``asked`` is True for a lookup the agent made itself: up to ``limit`` notes,
         then up to ``limit`` journal rows, by how well they match.
 
@@ -558,7 +645,10 @@ class Memory:
         most ``limit`` rows in all, chosen the way a person's memory answers a remark:
         what belongs to this room first, a note and a past exchange in turn, and another
         room's only when it shares at least two of the message's subject words. Practice
-        stays out of it, and the audience rule is the same for both kinds of lookup."""
+        stays out of it, and the audience rule is the same for both kinds of lookup.
+
+        ``only`` is the (visibility, place) a consolidation or review turn is working
+        from. It replaces what the scene could otherwise read."""
         words = content_words(query) if not asked else []
         match = " OR ".join(f'"{word}"' for word in words) if not asked else _fts(query)
         if not match:
@@ -567,7 +657,8 @@ class Memory:
         # sit below another room's in it.
         reach = limit if asked else max(limit * 6, 24)
         notes: list[dict[str, Any]] = []
-        where, args = self._note_filter(scene, asked=asked)
+        scoped = self._scope_filters(*only) if only else None
+        where, args = scoped[0] if scoped else self._note_filter(scene, asked=asked)
         for row in self.store.q(
             f"SELECT n.id,n.subject,n.text,n.ts,n.place,n.audience,n.visibility FROM notes_fts f JOIN notes n ON n.id=f.rowid "
             f"WHERE notes_fts MATCH ? AND {where} ORDER BY bm25(notes_fts) LIMIT ?",
@@ -578,7 +669,7 @@ class Memory:
                           "_here": row["place"] == scene.place or row["visibility"] == "anywhere",
                           "_text": f"{row['subject']} {row['text']}"})
         journal: list[dict[str, Any]] = []
-        where, args = self._journal_filter(scene, asked=asked)
+        where, args = scoped[1] if scoped else self._journal_filter(scene, asked=asked)
         for row in self.store.q(
             f"SELECT j.id,j.ts,j.place,j.place_label,j.actor_name,j.heard,j.said,j.people FROM journal_fts f JOIN journal j ON j.id=f.rowid "
             f"WHERE journal_fts MATCH ? AND {where} ORDER BY bm25(journal_fts) LIMIT ?",
