@@ -16,6 +16,7 @@ import os
 import signal
 import time
 import secrets
+import shlex
 import platform
 from pathlib import Path
 from typing import Any
@@ -30,7 +31,7 @@ from .decisions import Decider
 from . import github
 from .mcp import McpServer
 from .memory import Memory, owner_work_seen
-from .mind import MIND_INSTRUCTIONS, TOOLS, WAKE_GRACE, WAKE_REFUSED, Mind
+from .mind import MIND_INSTRUCTIONS, TOOLS, WAKE_GRACE, Mind
 from .monitors import Monitors
 from .oscompat import IS_WINDOWS, FileLock, chmod_private, endpoint_path, write_endpoint
 from .outbox import Outbox
@@ -197,22 +198,14 @@ class Daemon:
         """Places whose connector will not set a wake-up: what the agent holds for them
         waits until someone speaks there. A place can go quiet for a reason that is
         settled in front of Vigil, where no turn of its own ever fails."""
-        refusals = []
-        for row in self.store.q("SELECT key, value FROM meta WHERE key LIKE ?", (WAKE_REFUSED + "%",)):
-            try:
-                record = json.loads(row["value"])
-            except ValueError:
-                continue
-            place = row["key"][len(WAKE_REFUSED):]
-            label = self.store.one("SELECT place_label FROM journal WHERE place=? AND place_label!='' ORDER BY id DESC LIMIT 1", (place,))
-            refusals.append({"place": label["place_label"] if label else place, "since": record.get("since"), "last": record.get("last"),
-                             "count": record.get("count"), "reason": record.get("reason")})
-        return refusals
+        return [{"place": name, "place_key": key, "since": record.get("since"), "last": record.get("last"),
+                 "count": record.get("count"), "reason": record.get("reason")}
+                for key, name, record in schedule.refused_wakes(self.store)]
 
     def _wake_broken(self) -> list[dict[str, Any]]:
         """Places that have lost their wake-ups until someone puts the connector right."""
-        return [{"place": place, "since": record.get("since"), "reason": record.get("reason")}
-                for place, record in schedule.broken_wakes(self.store)]
+        return [{"place": name, "place_key": key, "since": record.get("since"), "reason": record.get("reason")}
+                for key, name, record in schedule.broken_wakes(self.store)]
 
     async def _doctor(self, request: web.Request) -> web.Response:
         """Health checks, each "ok", "warn" or "fail". Saved connectors are asked now,
@@ -222,15 +215,20 @@ class Daemon:
         unreachable = await self.mind.check_wakes()
         checks: list[dict[str, str]] = []
         broken = self._wake_broken()
+
+        def check(level: str, item: dict[str, Any], fix: str) -> None:
+            key = item["place_key"]
+            name = f"{item['place']} ({key})" if item.get("place", key) != key else key
+            checks.append({"level": level, "place_key": key, "check": f"wake-up for {name}: {item['reason']}", "fix": fix})
+
         for item in broken:
-            checks.append({"level": "fail", "check": f"wake-up for {item['place']}: {item['reason']}",
-                           "fix": f"send a message in {item['place']} so its connector hands over a current credential, then run `vigil doctor` again; "
-                                  "if the place is retired, hold it with `vigil wake --hold`"})
+            check("fail", item, f"send a message in {item['place']} so its connector hands over a current credential, then run `vigil doctor` again; "
+                                f"if the place is retired, hold it with `vigil wake --hold {shlex.quote(item['place_key'])}`")
         for item in unreachable:
-            checks.append({"level": "warn", "check": f"wake-up for {item['place']}: {item['reason']}", "fix": "check that the connector is running"})
+            check("warn", item, "check that the connector is running")
         for item in self._wake_refusals():
-            if item["place"] not in {entry["place"] for entry in broken}:
-                checks.append({"level": "warn", "check": f"wake-up for {item['place']}: {item['reason']}", "fix": "see logs/vigil.log; it is asked again on its own"})
+            if item["place_key"] not in {entry["place_key"] for entry in broken}:
+                check("warn", item, "see logs/vigil.log; it is asked again on its own")
         if not checks:
             checks.append({"level": "ok", "check": "wake-ups: no connector has turned one away", "fix": ""})
         error = self.store.meta_get("last_dream_error")

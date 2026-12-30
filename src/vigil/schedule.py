@@ -393,11 +393,10 @@ def wake_held_place(store: Store, surface: str, place: str) -> bool:
     return any(isinstance(entry, str) and entry and (entry == surface or place.startswith(entry)) for entry in entries)
 
 
-def broken_wakes(store: Store) -> list[tuple[str, dict[str, Any]]]:
-    """(place name, record) for each place that has lost its wake-ups. A held place is
-    left out: the operator has already taken it out of service."""
+def _wake_records(store: Store, prefix: str) -> list[tuple[str, str, dict[str, Any]]]:
+    """(place key, place name, record) for each wake-up record under a prefix. A held
+    place is left out: the operator has already taken it out of service."""
     found = []
-    prefix = WAKE_BROKEN_PREFIX
     for row in store.q("SELECT key, value FROM meta WHERE substr(key,1,?)=?", (len(prefix), prefix)):
         place = row["key"][len(prefix):]
         if wake_held_place(store, place.split(":", 1)[0], place):
@@ -407,8 +406,18 @@ def broken_wakes(store: Store) -> list[tuple[str, dict[str, Any]]]:
         except ValueError:
             continue
         label = store.one("SELECT place_label FROM journal WHERE place=? AND place_label!='' ORDER BY id DESC LIMIT 1", (place,))
-        found.append((label["place_label"] if label else place, record))
+        found.append((place, label["place_label"] if label else place, record))
     return found
+
+
+def broken_wakes(store: Store) -> list[tuple[str, str, dict[str, Any]]]:
+    """Places that have lost their wake-ups."""
+    return _wake_records(store, WAKE_BROKEN_PREFIX)
+
+
+def refused_wakes(store: Store) -> list[tuple[str, str, dict[str, Any]]]:
+    """Places whose connector will not set a wake-up just now."""
+    return _wake_records(store, WAKE_REFUSED_PREFIX)
 
 
 def _wake_entries(config: Config, store: Store) -> dict[str, Any]:
@@ -417,26 +426,11 @@ def _wake_entries(config: Config, store: Store) -> dict[str, Any]:
         row["state"]: row["n"]
         for row in store.q("SELECT state, count(*) AS n FROM tasks WHERE state IN ('queued','running') GROUP BY state")
     }
-    broken: list[dict[str, Any]] = []
-    for place, record in broken_wakes(store):
-        broken.append({"place": place, "reason": record.get("reason"), "since": _iso_local(record.get("since"), config.timezone)})
-    refusals: list[dict[str, Any]] = []
-    for row in store.q("SELECT key, value FROM meta WHERE key LIKE ?", (WAKE_REFUSED_PREFIX + "%",)):
-        try:
-            record = json.loads(row["value"])
-        except ValueError:
-            continue
-        place = row["key"][len(WAKE_REFUSED_PREFIX):]
-        label = store.one(
-            "SELECT place_label FROM journal WHERE place=? AND place_label!='' ORDER BY id DESC LIMIT 1",
-            (place,),
-        )
-        refusals.append({
-            "place": label["place_label"] if label else place,
-            "count": record.get("count"),
-            "reason": record.get("reason"),
-            "last": _iso_local(record.get("last"), config.timezone),
-        })
+    broken = [{"place": name, "place_key": key, "reason": record.get("reason"), "since": _iso_local(record.get("since"), config.timezone)}
+              for key, name, record in broken_wakes(store)]
+    refusals = [{"place": name, "place_key": key, "count": record.get("count"), "reason": record.get("reason"),
+                 "last": _iso_local(record.get("last"), config.timezone)}
+                for key, name, record in refused_wakes(store)]
     return {
         "pending_follow_ups": pending_follow_ups,
         "active_tasks": active_tasks,

@@ -4,12 +4,13 @@ the decision log. One SQLite file per agent, written only by the daemon.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 import time
 from pathlib import Path
 from typing import Any
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -122,6 +123,20 @@ class Store:
     def run(self, sql: str, args: Iterable[Any] = ()) -> int:
         cursor = self.db.execute(sql, tuple(args))
         return cursor.lastrowid if cursor.lastrowid is not None else 0
+
+    @contextlib.contextmanager
+    def atomic(self) -> Iterator[None]:
+        """All of the writes made inside, or none of them. For code with no await in it:
+        every caller shares the one connection."""
+        self.db.execute("SAVEPOINT atomic")
+        try:
+            yield
+            self.db.execute("RELEASE atomic")
+        except BaseException:
+            if self.db.in_transaction:  # SQLite ends it itself after some errors
+                self.db.execute("ROLLBACK TO atomic")
+                self.db.execute("RELEASE atomic")
+            raise
 
     def meta_get(self, key: str, default: str | None = None) -> str | None:
         row = self.one("SELECT value FROM meta WHERE key=?", (key,))

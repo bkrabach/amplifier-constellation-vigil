@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import sys
 import urllib.error
 import urllib.request
@@ -314,6 +315,12 @@ def cmd_doctor(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+def _hold_command(item: dict) -> str:
+    """The command that stops Vigil asking a place for wake-ups, ready to copy."""
+    key = item.get("place_key")
+    return f" To stop asking there: vigil wake --hold {shlex.quote(key)}" if key else ""
+
+
 def cmd_status(args: argparse.Namespace) -> None:
     import time
 
@@ -347,15 +354,15 @@ def cmd_status(args: argparse.Namespace) -> None:
         print(f"unhealthy: consolidation did not finish ({status['last_dream_error']}). Run `vigil doctor`.")
     broken = status.get("wake_broken") or []
     for item in broken:
-        print(f"unhealthy: {item['place']} cannot be woken: {item['reason']}. Run `vigil doctor`.")
+        print(f"unhealthy: {item['place']} cannot be woken: {item['reason']}. Run `vigil doctor`.{_hold_command(item)}")
     print(f"holding: {status['pending_follow_ups']} follow-up(s); tasks: {status['tasks'] or 'none'}")
     if status.get("sessions_without_tools_24h"):
         print(f"warning: {status['sessions_without_tools_24h']} conversation(s) in 24h where the engine never opened the memory tools (see logs/vigil.log)")
     for refusal in status.get("wake_refusals") or []:
-        if refusal["place"] in {item["place"] for item in broken}:
+        if refusal.get("place_key", refusal["place"]) in {item.get("place_key", item["place"]) for item in broken}:
             continue
         since = time.strftime("%Y-%m-%d %H:%M", time.localtime(refusal.get("since") or 0))
-        print(f"warning: {refusal['place']} has not let a wake-up be set since {since} ({refusal['count']} {'try' if refusal['count'] == 1 else 'tries'}): {refusal['reason']}. What is held for it waits until someone speaks there.")
+        print(f"warning: {refusal['place']} has not let a wake-up be set since {since} ({refusal['count']} {'try' if refusal['count'] == 1 else 'tries'}): {refusal['reason']}. What is held for it waits until someone speaks there.{_hold_command(refusal)}")
     for late in status.get("overdue") or []:
         since = time.strftime("%Y-%m-%d %H:%M", time.localtime(late.get("since") or 0))
         print(f"waiting: {late['count']} follow-up(s) held for {late['place']}, due since {since}, with no turn there to bring them up. They come up on the next message there.")

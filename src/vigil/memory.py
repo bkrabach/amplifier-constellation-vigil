@@ -40,6 +40,7 @@ log = logging.getLogger("vigil.memory")
 TRUST = {"os": 3, "conversations": 3, "companion": 3, "slack": 2, "minecraft": 1, "direct": 0}
 
 VISIBILITIES = ("here", "anywhere", "owner")
+NOTE_CHARS = 4000  # the most a note holds
 SCOPES = ("here", "person", "owner")
 
 
@@ -442,7 +443,7 @@ class Memory:
             person = self.find_person(subject.split(":", 1)[1])
         note_id = self.store.run(
             "INSERT INTO notes(ts,subject,text,visibility,place,audience,person,source_session,people) VALUES(?,?,?,?,?,?,?,?,?)",
-            (now(), subject.strip()[:120], text.strip()[:4000], visibility, scene.place, scene.audience, person, scene.session,
+            (now(), subject.strip()[:120], text.strip()[:NOTE_CHARS], visibility, scene.place, scene.audience, person, scene.session,
              json.dumps(sorted(set(scene.people.values())))),
         )
         self.store.run("INSERT INTO notes_fts(rowid,subject,text) VALUES(?,?,?)", (note_id, subject, text))
@@ -457,54 +458,76 @@ class Memory:
         self.store.run("DELETE FROM notes_fts WHERE rowid=?", (note_id,))
         return True
 
-    def note_rewrite(self, scene: Scene, ids: list[int], subject: str, text: str, visibility: str = "") -> int:
-        """Rewrite the first of these notes in place and retire the others, which it
-        now covers. The note keeps its visibility and place, so all must share them,
-        and it never travels with more people than every one of them did. Raises
-        ValueError, having changed nothing, when that cannot be done."""
+    def note_scope(self, note_id: int) -> tuple[str, str] | None:
+        """(visibility, place) of a note, the place only where it limits who reads it."""
+        row = self.store.one("SELECT visibility, place FROM notes WHERE id=?", (note_id,))
+        return (row["visibility"], (row["place"] or "") if row["visibility"] == "here" else "") if row else None
+
+    def note_rewrite(self, scene: Scene, ids: list[int], subject: str, text: str, visibility: str = "",
+                     only: tuple[str, str] | None = None) -> int:
+        """Write one new note in place of these and archive them all, so what they said
+        is kept. The new note has their visibility and place, so all must share them,
+        and it never travels with more people than every one of them did. ``only`` is
+        the (visibility, place) a consolidation or review turn is working from. Raises
+        ValueError, having changed nothing, when this cannot be done."""
         ids = list(dict.fromkeys(ids))
+        text = text.strip()
+        if len(text) > NOTE_CHARS:
+            raise ValueError(f"A note holds at most {NOTE_CHARS} characters and this one has {len(text)}. Nothing was changed: shorten it, or keep the details in a note of their own.")
         where, args = self._note_filter(scene)
         rows = []
         for note_id in ids:
-            row = self.store.one(f"SELECT id,visibility,place,people FROM notes WHERE id=? AND {where}", (note_id, *args))
+            row = self.store.one(f"SELECT id,place,audience,people FROM notes WHERE id=? AND {where}", (note_id, *args))
             if not row:
                 raise ValueError(f"No note #{note_id} is readable here.")
             rows.append(row)
-        kept = rows[0]["visibility"]
+        scope = self.note_scope(ids[0])
+        if any(self.note_scope(note_id) != scope for note_id in ids):
+            raise ValueError("Only notes with the same visibility and place can be merged. Merge each set on its own, or write a new note.")
+        kept, place = scope
+        if only is not None and scope != only:
+            raise ValueError(f"Note #{ids[0]} does not have the visibility and place of what this turn is working from. Leave it as it is and write a new note.")
         if visibility == "here" and kept == "owner" and scene.audience == "owner":
             visibility = "owner"  # as `note_add` reads "here" in an owner-private scene
         if visibility and visibility != kept:
             raise ValueError(f"Note #{ids[0]} has visibility {kept}, which a rewrite keeps. Write a new note to change who can read it.")
-        for row in rows:
-            if row["visibility"] != kept or (kept == "here" and row["place"] != rows[0]["place"]):
-                raise ValueError("Only notes with the same visibility and place can be merged.")
+        # Saying nothing must not send this talk everywhere.
+        if kept == "anywhere" and visibility != "anywhere":
+            raise ValueError(f"Note #{ids[0]} can be recalled anywhere, and a rewrite keeps that. Give visibility anywhere if the new text may be, or write a new note.")
         # From a conversation, a room's note is rewritten only in that room: anywhere
         # else would carry this talk into it. The consolidation pass is in no room.
-        if kept == "here" and scene.surface != "background" and rows[0]["place"] != scene.place:
+        if kept == "here" and scene.surface != "background" and place != (scene.place or ""):
             raise ValueError("That note belongs to another place. Write a new note here, or leave it to the consolidation pass.")
         people = set(scene.people.values())
         for row in rows:
             people &= set(json.loads(row["people"] or "[]"))
+        # The narrowest audience of the sources: a private message's note stays one.
+        source = min(rows, key=lambda row: {"dm": 0, "owner": 1}.get(row["audience"], 2))
         person = self.find_person(subject.split(":", 1)[1]) if subject.lower().startswith("person:") else None
-        self.store.run("UPDATE notes SET ts=?, subject=?, text=?, person=?, source_session=?, people=? WHERE id=?",
-                       (now(), subject.strip()[:120], text.strip()[:4000], person, scene.session, json.dumps(sorted(people)), ids[0]))
-        self.store.run("DELETE FROM notes_fts WHERE rowid=?", (ids[0],))
-        self.store.run("INSERT INTO notes_fts(rowid,subject,text) VALUES(?,?,?)", (ids[0], subject, text))
-        for note_id in ids[1:]:
-            self.note_archive(scene, note_id)
-        return ids[0]
+        marks = ",".join("?" * len(ids))
+        with self.store.atomic():
+            note_id = self.store.run(
+                "INSERT INTO notes(ts,subject,text,visibility,place,audience,person,source_session,people) VALUES(?,?,?,?,?,?,?,?,?)",
+                (now(), subject.strip()[:120], text, kept, source["place"], source["audience"], person, scene.session,
+                 json.dumps(sorted(people))),
+            )
+            self.store.run("INSERT INTO notes_fts(rowid,subject,text) VALUES(?,?,?)", (note_id, subject, text))
+            self.store.run(f"UPDATE notes SET archived=1 WHERE id IN ({marks})", ids)
+            self.store.run(f"DELETE FROM notes_fts WHERE rowid IN ({marks})", ids)
+        return note_id
 
     def notes_to_review(self, scene: Scene) -> list[dict[str, Any]]:
-        """The notes that have at least one other they could be merged with, those that
-        share visibility and place side by side."""
+        """The notes that have at least one other they could be merged with, in the
+        order of a review: by visibility and place, then subject."""
         where, args = self._note_filter(scene)
         groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
-        for row in self.store.q(f"SELECT id,ts,subject,text,visibility,place FROM notes WHERE {where} ORDER BY lower(subject), ts", args):
-            here = row["visibility"] == "here"
-            groups.setdefault((row["visibility"], row["place"] if here else ""), []).append(
+        for row in self.store.q(f"SELECT id,ts,subject,text,visibility,place FROM notes WHERE {where}", args):
+            place = (row["place"] or "") if row["visibility"] == "here" else ""
+            groups.setdefault((row["visibility"], place), []).append(
                 {"id": row["id"], "subject": row["subject"], "note": row["text"], "visibility": row["visibility"],
-                 "place": row["place"] if here else "", "saved": time.strftime("%Y-%m-%d", time.localtime(row["ts"]))})
-        return [note for group in groups.values() if len(group) > 1 for note in group]
+                 "place": place, "saved": time.strftime("%Y-%m-%d", time.localtime(row["ts"]))})
+        return [note for key in sorted(groups) if len(groups[key]) > 1
+                for note in sorted(groups[key], key=lambda n: (n["subject"].lower(), n["id"]))]
 
     def _note_filter(self, scene: Scene, asked: bool = False) -> tuple[str, list[Any]]:
         """``asked`` marks an explicit lookup. The owner, asking in private, may look up
