@@ -459,7 +459,7 @@ def test_real_reflex_thresholds_in_mind_both_modes(tmp_path: Path, monkeypatch, 
                 home,
                 f"""
 [agent]
-name = "Tron"
+name = "Sentinel"
 [owner]
 name = "Ada"
 os_user = "ada"
@@ -508,7 +508,7 @@ source_name = "amplifier-ring"
                 assert dream_res == {"entries": 2, "kept": 1}
                 dream_events = [e for e in daemon.telemetry._queue if e["event"] == "vigil:decision" and e["data"]["reflex"] == "salience"]
                 assert len(dream_events) == 1
-                assert dream_events[0]["data"]["session_id"] == "amplifier-ring-tron-dream"
+                assert dream_events[0]["data"]["session_id"] == "amplifier-ring-sentinel-dream"
 
                 # 4. Home._run (finished): prob 0.50 < 0.60 stops after 1 turn despite confidence=0.97; prob 0.70 continues!
                 prompts_sent: list[str] = []
