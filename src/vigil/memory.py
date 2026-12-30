@@ -596,6 +596,19 @@ class Memory:
         shared, args = self._overlap(scene)
         return f"(place=? OR ({shared} AND {guard}))", [scene.place, *args, *guard_args]
 
+    def _scope_filters(self, visibility: str, place: str) -> list[tuple[str, list[Any]]]:
+        """What a consolidation or review turn may look up, for notes and then the
+        journal: its own visibility and place, and notes recallable anywhere. Never a
+        private message, and nothing from a rehearsal place."""
+        guard, guard_args = self._outside_rehearsal(Scene(session="", place=place))
+        own = {"owner": ("audience='owner'", []), "here": ("place=? AND audience NOT IN ('owner','dm')", [place])}
+        journal, args = own.get(visibility, ("0", []))
+        return [
+            (f"archived=0 AND audience!='dm' AND {guard} AND (visibility='anywhere' OR (visibility=? AND (visibility!='here' OR place=?)))",
+             [*guard_args, visibility, place]),
+            (f"{journal} AND {guard}", [*args, *guard_args]),
+        ]
+
     def last_here(self, scene: Scene) -> dict[str, Any] | None:
         row = self.store.one("SELECT ts, heard, said FROM journal WHERE place=? AND COALESCE(mode,'')!='overheard' ORDER BY ts DESC LIMIT 1", (scene.place,))
         return dict(row) if row else None
@@ -623,7 +636,8 @@ class Memory:
         )
         return [dict(r) | {"with": self.who_was_there(scene, r["people"])} for r in rows]
 
-    def search(self, scene: Scene, query: str, limit: int = 6, asked: bool = True) -> list[dict[str, Any]]:
+    def search(self, scene: Scene, query: str, limit: int = 6, asked: bool = True,
+               only: tuple[str, str] | None = None) -> list[dict[str, Any]]:
         """``asked`` is True for a lookup the agent made itself: up to ``limit`` notes,
         then up to ``limit`` journal rows, by how well they match.
 
@@ -631,7 +645,10 @@ class Memory:
         most ``limit`` rows in all, chosen the way a person's memory answers a remark:
         what belongs to this room first, a note and a past exchange in turn, and another
         room's only when it shares at least two of the message's subject words. Practice
-        stays out of it, and the audience rule is the same for both kinds of lookup."""
+        stays out of it, and the audience rule is the same for both kinds of lookup.
+
+        ``only`` is the (visibility, place) a consolidation or review turn is working
+        from. It replaces what the scene could otherwise read."""
         words = content_words(query) if not asked else []
         match = " OR ".join(f'"{word}"' for word in words) if not asked else _fts(query)
         if not match:
@@ -640,7 +657,8 @@ class Memory:
         # sit below another room's in it.
         reach = limit if asked else max(limit * 6, 24)
         notes: list[dict[str, Any]] = []
-        where, args = self._note_filter(scene, asked=asked)
+        scoped = self._scope_filters(*only) if only else None
+        where, args = scoped[0] if scoped else self._note_filter(scene, asked=asked)
         for row in self.store.q(
             f"SELECT n.id,n.subject,n.text,n.ts,n.place,n.audience,n.visibility FROM notes_fts f JOIN notes n ON n.id=f.rowid "
             f"WHERE notes_fts MATCH ? AND {where} ORDER BY bm25(notes_fts) LIMIT ?",
@@ -651,7 +669,7 @@ class Memory:
                           "_here": row["place"] == scene.place or row["visibility"] == "anywhere",
                           "_text": f"{row['subject']} {row['text']}"})
         journal: list[dict[str, Any]] = []
-        where, args = self._journal_filter(scene, asked=asked)
+        where, args = scoped[1] if scoped else self._journal_filter(scene, asked=asked)
         for row in self.store.q(
             f"SELECT j.id,j.ts,j.place,j.place_label,j.actor_name,j.heard,j.said,j.people FROM journal_fts f JOIN journal j ON j.id=f.rowid "
             f"WHERE journal_fts MATCH ? AND {where} ORDER BY bm25(journal_fts) LIMIT ?",

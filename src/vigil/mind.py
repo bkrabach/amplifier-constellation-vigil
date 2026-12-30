@@ -1777,6 +1777,9 @@ class Mind:
         if not sid or scene is None:
             raise ToolError("There is no active turn for this session.")
         memory = self.memory
+        # The consolidation or review turn this call belongs to, which reads, writes
+        # and retires within its one visibility and place.
+        turn = self.dream_scope if scene.place == DREAM_PLACE else None
         if name == "mind_commitment_save":
             values = dict(args)
             if values.get("audience_scope") == "here":
@@ -1819,7 +1822,8 @@ class Mind:
                                     options=args.get("options"), dedup="mind:" + key)
                 return {"id": ident, "state": "staged", "delivered": False}
         if name == "mind_recall":
-            hits = memory.search(scene, str(args.get("query") or ""), int(args.get("limit") or 6))
+            hits = memory.search(scene, str(args.get("query") or ""), int(args.get("limit") or 6),
+                                 only=(turn.visibility, turn.place) if turn else None)
             if not hits:
                 # Asked about a test workspace, a live agent guessed at reasons for finding nothing.
                 apart = " What you did in places your owner marked as practice (a test workspace, a scratch world) is kept apart on purpose: you recall it there, or when your owner asks you in private." if memory.practice_kept_apart(scene) and scene.audience != "owner" else ""
@@ -1845,7 +1849,6 @@ class Mind:
             visibility = str(args.get("visibility") or "here")
             if visibility not in VISIBILITIES:
                 visibility = "here"
-            turn = self.dream_scope if scene.place == DREAM_PLACE else None
             replaces = args.get("replaces")
             if replaces is not None:
                 # Strictly: `int` would read "12" as notes 1 and 2, and True as note 1.
@@ -1879,9 +1882,9 @@ class Mind:
             note_id = memory.note_add(target, subject, text, visibility)
             return f"Saved as note #{note_id}."
         if name == "mind_forget":
-            ident, turn = int(args.get("note_id") or 0), self.dream_scope if scene.place == DREAM_PLACE else None
-            if turn and turn.review and memory.note_scope(ident) != (turn.visibility, turn.place):
-                raise ToolError("That note is not one of those under review. Leave it as it is.")
+            ident = int(args.get("note_id") or 0)
+            if turn and memory.note_scope(ident) != (turn.visibility, turn.place):
+                raise ToolError("That note does not have the visibility and place of what this turn is working from. Leave it as it is.")
             return "Retired." if memory.note_archive(scene, ident) else "No such note is readable here."
         if name == "mind_people":
             wanted = str(args.get("name") or "")

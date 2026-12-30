@@ -18,7 +18,7 @@ from vigil import cli, prompts, schedule
 from vigil.config import Config, ensure_layout
 from vigil.daemon import Daemon
 from vigil.mcp import ToolError
-from vigil.mind import DREAM_PLACE, NO_WAKE_TOOL, WAKE_HOLD, wake_held
+from vigil.mind import DREAM_PLACE, NO_WAKE_TOOL, WAKE_HOLD, DreamScope, wake_held
 from vigil.store import now
 from vigil.surfaces import Scene
 
@@ -241,6 +241,77 @@ def test_each_consolidation_turn_writes_only_where_its_entries_came_from(daemon)
     assert asyncio.run(daemon.mind.dream()) == {"entries": 3, "kept": 3}
     assert scopes == [("here", ROOM), ("here", other), ("owner", "")] and len(refused) == 7
     assert all_notes(daemon) == before and daemon.mind.dream_scope is None
+
+
+def notebook_of_three(daemon):
+    """A note and a journal entry each for the owner and two rooms, and one note
+    recallable anywhere, all about "launch". Returns the note ids."""
+    other = "slack:T1:C2"
+    private = owner_private(daemon)
+    notes = {key: daemon.memory.note_add(scene, "launch", f"launch note {key}", visibility) for key, scene, visibility in
+             (("here", room(daemon), "here"), ("other", room(daemon, other), "here"),
+              ("owner", private, "owner"), ("anywhere", room(daemon, other), "anywhere"))}
+    for key, scene in (("here", room(daemon)), ("other", room(daemon, other)), ("owner", private)):
+        scene.heard = f"launch journal {key} " + "a detail worth keeping " * 12
+        daemon.memory.journal_add(scene, "Noted.", "", "end_turn")
+    return notes
+
+
+def recalled(text):
+    return {f"{kind} {key}" for kind in ("note", "journal") for key in ("here", "other", "owner", "anywhere")
+            if f"launch {kind} {key}" in text}
+
+
+def test_a_consolidation_turn_recalls_only_its_own_scope(daemon):
+    notebook_of_three(daemon)
+    seen = {}
+
+    async def recall(scene, items):
+        scope = daemon.mind.dream_scope
+        seen[(scope.visibility, scope.place)] = recalled(await daemon.mind.call("dream", "mind_recall", {"query": "launch"}))
+
+    runtime(daemon, act=recall)
+    daemon.store.meta_set("last_rollup", str(now()))
+    asyncio.run(daemon.mind.dream())
+    assert seen == {
+        ("here", ROOM): {"note here", "journal here", "note anywhere"},
+        ("here", "slack:T1:C2"): {"note other", "journal other", "note anywhere"},
+        ("owner", ""): {"note owner", "journal owner", "note anywhere"},
+    }
+
+
+@pytest.mark.parametrize("visibility,place,expected", [
+    ("here", ROOM, {"note here", "journal here", "note anywhere"}),
+    ("anywhere", "", {"note anywhere"}),
+])
+def test_a_review_turn_recalls_only_its_own_scope(daemon, visibility, place, expected):
+    notebook_of_three(daemon)
+    as_dream(daemon)
+    daemon.mind.dream_scope = DreamScope(visibility, place, review=True)
+    assert recalled(call(daemon, "mind_recall", query="launch")) == expected
+
+
+def test_a_room_recall_leaves_out_private_messages_heard_in_the_same_place(daemon):
+    """A game world is one place for its public chat and its whispers."""
+    whisper = Scene(session="w", surface="minecraft", place=ROOM, audience="dm", heard="launch journal other")
+    daemon.memory.note_add(whisper, "launch", "launch note other", "here")
+    daemon.memory.journal_add(whisper, "Noted.", "", "end_turn")
+    as_dream(daemon)
+    daemon.mind.dream_scope = DreamScope("here", ROOM)
+    assert recalled(call(daemon, "mind_recall", query="launch")) == set()
+
+
+def test_a_consolidation_turn_retires_only_its_own_notes(daemon):
+    notes = notebook_of_three(daemon)
+    as_dream(daemon)
+    daemon.mind.dream_scope = DreamScope("here", ROOM)
+    before = all_notes(daemon)
+    for key in ("owner", "other", "anywhere"):
+        with pytest.raises(ToolError, match="Leave it as it is"):
+            call(daemon, "mind_forget", note_id=notes[key])
+    assert all_notes(daemon) == before
+    assert call(daemon, "mind_forget", note_id=notes["here"]) == "Retired."
+    assert [n["id"] for n in live_notes(daemon)] == [notes["other"], notes["owner"], notes["anywhere"]]
 
 
 def test_a_consolidation_turn_can_rewrite_its_own_note(daemon):
