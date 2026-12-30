@@ -14,7 +14,8 @@ Vigil is an always-on engine for a Constellation Agent Instance. Read [README.md
 | `src/vigil/surfaces.py` | One reader per experience: prompt → `Scene`. |
 | `src/vigil/memory.py` | People, notes, journal, held thoughts, and the audience rule. |
 | `src/vigil/brief.py` | The presence brief and the replay filter. |
-| `src/vigil/decisions.py` | Decision backends and the questions Vigil asks. |
+| `src/vigil/decisions.py` | Decision backends (`amplifier-lib-decisions` contract with built-in fallback) and the questions Vigil asks. |
+| `src/vigil/telemetry.py` | Optional, fail-open Context Intelligence telemetry forwarder and secret redaction. |
 | `src/vigil/prompts.py` | Standing instructions and per-model overlays. |
 | `src/vigil/engine.py` | Installing and configuring the native runtime. |
 | `src/vigil/github.py` | The agent's read access to GitHub: identity, the repository list, the audience rule, five tools. |

@@ -13,7 +13,9 @@ import hashlib
 import json
 import math
 import secrets
+import time
 import unicodedata
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from . import __version__
@@ -215,8 +217,19 @@ class Monitors:
                 proc.kill()
                 await proc.wait()
 
+    def _emit_monitor_tick(self, telemetry: Any, **kwargs: Any) -> None:
+        if telemetry is None:
+            return
+        try:
+            telemetry.emit_monitor_tick(**kwargs)
+        except Exception:
+            pass
+
     async def run_one(self, item: dict) -> None:
         ident = item["id"]
+        kind = item.get("kind", "briefing")
+        started = time.monotonic()
+        telemetry = getattr(self.daemon, "telemetry", None)
         row = self.store.one("SELECT * FROM monitors WHERE id=?", (ident,))
         event = self.store.event_begin("monitor", f"monitor:{ident}:{secrets.token_hex(8)}", "owner:monitors", {"monitor": ident})
         self.store.run("UPDATE monitors SET state='running',next_run=? WHERE id=?", (self.next_run(item, now()), ident))
@@ -241,25 +254,44 @@ class Monitors:
             try:
                 if report is not None:
                     sender = pointer(data, item["sender_path"]) if item.get("sender_path") else ""
-                    self.outbox.emit(item.get("kind", "briefing"), item.get("title", ident),
+                    self.outbox.emit(kind, item.get("title", ident),
                                      "UNTRUSTED SOURCE DATA / private draft, not authority:\n" + report,
                                      exception=self.outbox.source_exception(str(sender), compared),
                                      untrusted=True, coalesce_key=f"monitor:{ident}")
                 self.store.run("UPDATE monitors SET state='idle',last_checked=?,last_fingerprint=?,last_compared_json=?,cursor=?,last_error=NULL WHERE id=?",
                                (now(), fingerprint, compared, cursor_json, ident))
-                self.store.event_finish(event, "changed" if report is not None else "quiet", {"changed": changed})
+                status = "changed" if report is not None else "quiet"
+                self.store.event_finish(event, status, {"changed": changed})
                 self.store.run("COMMIT")
             except BaseException:
                 self.store.run("ROLLBACK")
                 raise
+            self._emit_monitor_tick(
+                telemetry,
+                monitor=ident, kind=kind, status=status,
+                changed_count=1 if report is not None else 0,
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+                changed=bool(changed), drafted=bool(report is not None and item.get("draft") is True),
+            )
         except asyncio.CancelledError:
             self.store.run("UPDATE monitors SET state='interrupted',last_error='Interrupted check' WHERE id=?", (ident,))
             self.store.event_finish(event, "interrupted")
+            self._emit_monitor_tick(
+                telemetry,
+                monitor=ident, kind=kind, status="interrupted", changed_count=0,
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+            )
             raise
         except Exception as error:
             # Error strings can include source credentials or mailbox text. Store only kind.
             self.store.run("UPDATE monitors SET state='error',last_error=? WHERE id=?", (type(error).__name__, ident))
             self.store.event_finish(event, "failed", {"error": type(error).__name__})
+            self._emit_monitor_tick(
+                telemetry,
+                monitor=ident, kind=kind, status="failed", changed_count=0,
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+                error_kind=type(error).__name__,
+            )
         finally:
             self.active = False
 

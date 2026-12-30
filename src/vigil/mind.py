@@ -18,6 +18,7 @@ import json
 import logging
 import re
 import secrets
+import time
 from typing import Any
 
 import aiohttp
@@ -397,6 +398,7 @@ class Mind:
         self.store = daemon.store
         self.memory: Memory = daemon.memory
         self.decider: decisions.Decider = daemon.decider
+        self.telemetry: Any = getattr(daemon, "telemetry", None)
         self.tokens: dict[str, str] = {}
         self.used_tokens: set[str] = set()
         self.quiet_hops: dict[str, int] = {}
@@ -664,6 +666,8 @@ class Mind:
         self.scenes[sid] = scene
         await self._probe_wake(sid, scene)
         turn = self.turns[sid] = Turn(SPEECH_TOOLS.get(scene.surface))
+        turn_started = time.monotonic()
+        effort_selected: str | None = None
         event = self.store.event_begin("prompt", sid, scene.place, {"surface": scene.surface, "mode": scene.mode, "audience": scene.audience})
         try:
             wake_place = self._wake_place(sid, scene)
@@ -683,6 +687,7 @@ class Mind:
                     self.store.meta_set(f"wake:{scene.place}", str(now() + 300))
                 await self._arm_wake(sid, scene, None)
                 self.store.event_finish(event, "done", {"wake": "quiet"})
+                self._emit_turn_completed(sid, scene, effort_selected, turn_started, "quiet", stop_reason="end_turn")
                 return {"stopReason": "end_turn", "_meta": {VIGIL_META: {"wake": "quiet"}}}
 
             extras: dict[str, Any] = {"instructions": self._standing_instructions(scene)}
@@ -690,8 +695,10 @@ class Mind:
                 routed = await self._voice_to_game(link, sid, scene, meta, extras)
                 if routed is not None:
                     self.store.event_finish(event, "done", {"routed": "minecraft"})
+                    self._emit_turn_completed(sid, scene, effort_selected, turn_started, "routed", stop_reason="end_turn", spoke=True)
                     return routed
             effort, recall = await self._triage(scene)
+            effort_selected = effort
             if recall and scene.heard:
                 extras["recall"] = self.memory.search(scene, scene.heard, 4, asked=False)
             extras["can_return"] = self._wake_tool(sid, scene) is not None
@@ -724,6 +731,7 @@ class Mind:
                 await self._set_effort(link, sid, effort)
             if turn.cancelled:
                 self.store.event_finish(event, "cancelled")
+                self._emit_turn_completed(sid, scene, effort_selected, turn_started, "cancelled", stop_reason="cancelled")
                 return {"stopReason": "cancelled"}
 
             result = await link.runtime.request("session/prompt", params)
@@ -755,15 +763,79 @@ class Mind:
                                      thread=scene.thread, audience=scene.audience, turns=(row["turns"] if row else 0) + 1)
             await self._arm_wake(sid, scene, turn)
             self.store.event_finish(event, "done", {"stop": stop, "spoke": bool(said), "tools": len(turn.tools)})
+            self._emit_turn_completed(
+                sid, scene, effort_selected, turn_started, "done",
+                stop_reason=stop, spoke=bool(said), tool_count=len(turn.tools),
+                content={"heard": clip(scene.heard, 500), "said": clip(said, 500)} if (scene.heard or said) else None,
+            )
             return result
         except asyncio.CancelledError:
             self.store.event_finish(event, "cancelled")
+            self._emit_turn_completed(sid, scene, effort_selected, turn_started, "cancelled", stop_reason="cancelled")
             raise
         except Exception as error:
             self.store.event_finish(event, "failed", {"error": f"{type(error).__name__}: {error}"[:300]})
+            self._emit_turn_completed(sid, scene, effort_selected, turn_started, "failed", error_kind=type(error).__name__)
             raise
         finally:
             self.turns.pop(sid, None)
+
+    def _synthetic_session_id(self, suffix: str) -> str:
+        telemetry = getattr(self, "telemetry", None)
+        if telemetry is not None and hasattr(telemetry, "synthetic_session_id"):
+            try:
+                return telemetry.synthetic_session_id(suffix)
+            except Exception:
+                pass
+        slug = re.sub(r"[^a-z0-9_-]+", "-", self.config.agent_name.lower()).strip("-_") or "agent"
+        return f"vigil-{slug}-{suffix}"
+
+    def _emit_handoff(self, **kwargs: Any) -> None:
+        telemetry = getattr(self, "telemetry", None)
+        if telemetry is None:
+            return
+        try:
+            telemetry.emit_handoff(**kwargs)
+        except Exception:
+            log.debug("telemetry handoff skipped", exc_info=True)
+
+    def _emit_turn_completed(
+        self,
+        sid: str,
+        scene: Scene,
+        effort: str | None,
+        started_at: float,
+        status: str,
+        *,
+        stop_reason: str = "",
+        spoke: bool = False,
+        tool_count: int = 0,
+        error_kind: str | None = None,
+        content: dict[str, Any] | None = None,
+    ) -> None:
+        telemetry = getattr(self, "telemetry", None)
+        if telemetry is None:
+            return
+        try:
+            model = self.daemon.engine_model() if hasattr(self.daemon, "engine_model") else ""
+            telemetry.emit_turn_completed(
+                session_id=sid,
+                place=scene.place,
+                surface=scene.surface,
+                audience=scene.audience,
+                mode=scene.mode,
+                effort=effort,
+                model=model,
+                duration_ms=int((time.monotonic() - started_at) * 1000),
+                status=status,
+                stop_reason=stop_reason,
+                spoke=spoke,
+                tool_count=tool_count,
+                error_kind=error_kind,
+                content=content,
+            )
+        except Exception:
+            log.debug("telemetry turn_completed skipped", exc_info=True)
 
     _GAME_WORDS = re.compile(r"\b(mine(craft)?|block|build|craft|dig|chest|creeper|follow me|come (here|over|to me)|bring me|pickaxe|sword|torch|village|cave|farm|wood|stone|iron|diamond|inventory|hut|base|portal)\b", re.I)
 
@@ -773,7 +845,7 @@ class Mind:
         call session handle the turn in the ordinary way."""
         said = scene.heard.strip()
         if self.decider.available:
-            answers = await self.decider.ask("voice_route", {"caller_said": said[-800:]}, [decisions.GAME_TALK], timeout=2.0)
+            answers = await self.decider.ask("voice_route", {"caller_said": said[-800:]}, [decisions.GAME_TALK], timeout=2.0, session_id=sid)
             verdict = answers.get("route") if answers else None
             game = bool(verdict and not verdict.refused and verdict.value == "game" and verdict.confidence >= 0.65) if answers else bool(self._GAME_WORDS.search(said))
         else:
@@ -783,6 +855,11 @@ class Mind:
         call = str(((meta.get(surfaces.CONVERSATIONS_META) or {}).get("conversationId")) or sid)
         actor = scene.actor.handle if scene.actor else "caller"
         result = await self.bridge.ask(self.http, said, actor, self.memory.name_of(scene.actor_person), call)
+        self._emit_handoff(
+            direction="outbound", kind="voice_to_game", status=str(result.get("state") or "unknown"),
+            source_surface="companion", target_surface="minecraft", session_id=sid,
+            content={"said": clip(said, 500)} if said else None,
+        )
         if result["state"] == "replied":
             await link.front.send_notification("session/update", {"sessionId": sid, "update": {
                 "sessionUpdate": "agent_message_chunk", "messageId": secrets.token_hex(8), "content": {"type": "text", "text": result["text"]}}})
@@ -844,7 +921,10 @@ class Mind:
             "turn": scene.mode,
             "latest_message": heard[-1500:],
         }
-        answers = await self.decider.ask("triage", state, decisions.triage_questions(), timeout=float(self.config.mind("triage_timeout", 2.5)))
+        answers = await self.decider.ask(
+            "triage", state, decisions.triage_questions(),
+            timeout=float(self.config.mind("triage_timeout", 2.5)), session_id=scene.session,
+        )
         if not answers:
             return None, hinted
         effort = None
@@ -1687,6 +1767,11 @@ class Mind:
                 "INSERT INTO tasks(ts,goal,runtime,state,origin_session,place,place_label,person,audience) VALUES(?,?,?,?,?,?,?,?,?)",
                 (now(), goal[:8000], runtime, "queued", sid, scene.place, scene.place_label, scene.actor_person, scene.audience),
             )
+            self._emit_handoff(
+                direction="outbound", kind="delegate_queued", status="queued",
+                source_surface=scene.surface, target_runtime=runtime, task_id=task_id, session_id=sid,
+                content={"goal": clip(goal, 500)},
+            )
             self.daemon.kick()
             return f"Delegated as task #{task_id}. The result will come back to you in a later brief for this conversation."
         raise ToolError(f"Unknown tool {name}")
@@ -1789,6 +1874,11 @@ class Mind:
             there = Scene(session=last["session"] if last else "", surface=target.surface, place=target.place, place_label=target.place_label, audience="group")
             if last and self._wake_tool(there.session, there):
                 self.wake_target, note = (there.session, there), ""
+        self._emit_handoff(
+            direction="outbound", kind="follow_up_elsewhere", status="scheduled",
+            source_surface=scene.surface, target_surface=target.surface, session_id=scene.session,
+            content={"about": clip(about, 500)},
+        )
         stays = "" if every else " It stays in your brief there until you close it with mind_cancel."
         return f"Held as follow-up #{thought_id}, due {when}. It will come back to you in {target.place_label}, the next time you are active there.{stays}{note}"
 
@@ -1836,6 +1926,12 @@ class Mind:
         if current and current["state"] == "cancelled":
             return
         self.store.run("UPDATE tasks SET state=?, result=?, error=?, finished=? WHERE id=?", (state, report[:20000], error, now(), task_id))
+        self._emit_handoff(
+            direction="inbound", kind="delegate_completed", status=state,
+            target_runtime=task["runtime"] or self.config.background_runtime, task_id=task_id,
+            session_id=task.get("origin_session") or self._synthetic_session_id(f"task-{task_id}"),
+            content={"report": clip(report, 500)} if report else None,
+        )
         outcome = report.strip() or (f"It did not finish: {error}" if error else "It ended without a report.")
         self.memory.thought_add(scene, "task", f'Task #{task_id} ("{clip(task["goal"], 140)}") {"finished" if state == "done" else "ended early"}. Report: {outcome[:3000]}',
                                 now(), "here", task["person"], data={"task": task_id})
@@ -1852,7 +1948,13 @@ class Mind:
         for start in range(0, len(scored), 24):
             chunk = scored[start:start + 24]
             state = {"entries": [{"index": i, "who": r["actor_name"], "heard": clip(r["heard"], 260), "agent_said": clip(r["said"], 260)} for i, r in enumerate(chunk)]}
-            answers = await self.decider.ask("salience", state, decisions.salience_questions(len(chunk)), timeout=8.0) if self.decider.available else None
+            answers = (
+                await self.decider.ask(
+                    "salience", state, decisions.salience_questions(len(chunk)),
+                    timeout=8.0, session_id=self._synthetic_session_id("dream"),
+                )
+                if self.decider.available else None
+            )
             for i, row in enumerate(chunk):
                 if answers:
                     answer = answers.get(f"e{i}")
@@ -1970,7 +2072,10 @@ class Home:
                     break
                 # An end of turn is a report, not proof the goal was met. Ask a separate
                 # judge, and continue at most twice so a stuck run still ends.
-                answers = await self.mind.decider.ask("finished", {"goal": clip(check_finished, 1500), "final_report": clip(report, 3000)}, [decisions.FINISHED], timeout=6.0)
+                answers = await self.mind.decider.ask(
+                    "finished", {"goal": clip(check_finished, 1500), "final_report": clip(report, 3000)},
+                    [decisions.FINISHED], timeout=6.0, session_id=sid,
+                )
                 verdict = answers.get("finished") if answers else None
                 if not verdict or verdict.refused or verdict.value != "continue" or verdict.confidence < 0.6:
                     break
