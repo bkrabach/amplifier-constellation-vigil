@@ -19,6 +19,95 @@ KINDS = ("briefing", "decision", "interrupt", "fyi")
 # Sentinel `available_at` timestamp (2100-01-01T00:00:00Z) used while `briefing_times = []`
 # pauses scheduled digests. Re-enabling any briefing time immediately realigns deferred items.
 BRIEFING_PAUSED_AT = 4102444800.0
+# Bounds for `mind_outbox_list` tool output so ACP `tool_call_update` frames stay
+# well below the 65,536-byte connector/runtime limit even after JSON-in-JSON escaping.
+MIND_LIST_MAX_BYTES = 24_000
+MIND_LIST_MAX_WIRE_BYTES = 36_000
+MIND_LIST_ITEM_BODY_BYTES = 6_000
+MIND_LIST_DIGEST_ENTRY_BODY_BYTES = 1_000
+
+
+def _clip_utf8(text: str, max_bytes: int) -> tuple[str, bool]:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text, False
+    if max_bytes <= 0:
+        return "", True
+    return encoded[:max_bytes].decode("utf-8", errors="ignore"), True
+
+
+def _json_sizes(value: object) -> tuple[int, int]:
+    """Return (raw_utf8_bytes, wire_escaped_utf8_bytes) for a JSON tool payload."""
+    raw = json.dumps(value, ensure_ascii=False)
+    raw_bytes = len(raw.encode("utf-8"))
+    wire_bytes = len(json.dumps(raw, ensure_ascii=False).encode("utf-8"))
+    return raw_bytes, wire_bytes
+
+
+def _compact_digest(
+    compact: dict,
+    *,
+    digest_entry_body_bytes: int,
+    max_item_bytes: int,
+    max_item_wire_bytes: int,
+) -> dict:
+    raw_entries = compact.get("digest_items")
+    if not isinstance(raw_entries, list):
+        try:
+            raw_entries = json.loads(compact.get("body") or "[]")
+        except ValueError:
+            raw_entries = []
+    total_entries = len(raw_entries)
+    # Avoid duplicating the raw JSON digest blob in `body` alongside `digest_items`.
+    compact["body"] = f"Attention digest ({total_entries} item{'s' if total_entries != 1 else ''})"
+    bounded_entries = []
+    truncated_entries = False
+    for entry in raw_entries:
+        if not isinstance(entry, dict):
+            continue
+        ce = dict(entry)
+        if isinstance(ce.get("body"), str):
+            clipped, was_clipped = _clip_utf8(ce["body"], digest_entry_body_bytes)
+            if was_clipped:
+                ce["body"] = clipped
+                ce["preview_truncated"] = True
+        candidate = {**compact, "digest_items": [*bounded_entries, ce]}
+        raw_b, wire_b = _json_sizes([candidate])
+        if raw_b > max_item_bytes or wire_b > max_item_wire_bytes:
+            truncated_entries = True
+            break
+        bounded_entries.append(ce)
+    compact["digest_items"] = bounded_entries
+    if truncated_entries:
+        compact["digest_items_truncated"] = True
+        compact["digest_items_total"] = total_entries
+    return compact
+
+
+def _compact_item(
+    item: dict,
+    *,
+    body_bytes: int = MIND_LIST_ITEM_BODY_BYTES,
+    digest_entry_body_bytes: int = MIND_LIST_DIGEST_ENTRY_BODY_BYTES,
+    max_item_bytes: int = MIND_LIST_MAX_BYTES - 128,
+    max_item_wire_bytes: int = MIND_LIST_MAX_WIRE_BYTES - 160,
+) -> dict:
+    compact = dict(item)
+    if compact.get("is_digest"):
+        return _compact_digest(
+            compact,
+            digest_entry_body_bytes=digest_entry_body_bytes,
+            max_item_bytes=max_item_bytes,
+            max_item_wire_bytes=max_item_wire_bytes,
+        )
+    body = compact.get("body")
+    if isinstance(body, str):
+        clipped, was_clipped = _clip_utf8(body, body_bytes)
+        if was_clipped:
+            compact["body"] = clipped
+            compact["body_truncated"] = True
+            compact["body_length"] = len(body)
+    return compact
 
 
 def clock(value: str) -> tuple[int, int]:
@@ -191,18 +280,37 @@ class Outbox:
                     "SELECT id, state FROM outbox WHERE dedup=?", (window_dedup,))
                 if existing and existing["state"] == "deferred":
                     self.store.run(
-                        "UPDATE outbox SET created=?,title=?,body=?,options_json=?,untrusted=?,exception=? WHERE id=?",
-                        (stamp, title, body, json.dumps(options), int(untrusted), int(exception), existing["id"]))
+                        "UPDATE outbox SET created=?,title=?,body=?,options_json=?,untrusted=?,exception=?,coalesce_key=? WHERE id=?",
+                        (stamp, title, body, json.dumps(options), int(untrusted), int(exception), coalesce_key, existing["id"]))
+                    self.store.run(
+                        "UPDATE outbox SET state='superseded' WHERE state='deferred' AND coalesce_key=? AND id!=?",
+                        (coalesce_key, existing["id"]),
+                    )
                     if owns_transaction:
                         self.store.run("COMMIT")
                     return existing["id"]
+                # Supersede any earlier deferred snapshot (e.g., from quiet-hours deferral or a
+                # missed digest window) so the next digest carries only the latest monitor state.
+                self.store.run(
+                    "UPDATE outbox SET state='superseded' WHERE state='deferred' AND coalesce_key=?",
+                    (coalesce_key,),
+                )
                 if dedup is None and not existing:
                     dedup = window_dedup
+            elif state == "pending" and coalesce_key:
+                # Supersede prior unresolved pending snapshots for the same monitor (preserving
+                # counts_interrupt/interrupt_day for daily budget accounting) so repeated scans
+                # do not accumulate dozens of stale pending rows.
+                self.store.run(
+                    "UPDATE outbox SET state='superseded' WHERE state='pending' AND is_digest=0 "
+                    "AND (coalesce_key=? OR (coalesce_key IS NULL AND dedup IS NULL AND untrusted=1 AND kind=? AND title=?))",
+                    (coalesce_key, kind, title),
+                )
             ident = self.store.run(
-                "INSERT INTO outbox(created,kind,title,body,options_json,state,available_at,dedup,interrupt_day,counts_interrupt,untrusted,exception) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO outbox(created,kind,title,body,options_json,state,available_at,dedup,interrupt_day,counts_interrupt,untrusted,exception,coalesce_key) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (stamp, kind, title, body, json.dumps(options), state, available, dedup, day,
-                 int(interrupting and state == "pending"), int(untrusted), int(exception)))
+                 int(interrupting and state == "pending"), int(untrusted), int(exception), coalesce_key))
             if owns_transaction:
                 self.store.run("COMMIT")
             return ident
@@ -304,6 +412,77 @@ class Outbox:
             "AND (kind!='fyi' OR ?) ORDER BY id LIMIT ?",
             (bounded_after, now(), int(include_quiet), bounded_limit))]
 
+    def listing_bounded(
+        self,
+        *,
+        after: int = 0,
+        limit: int = 50,
+        include_quiet: bool = False,
+        include_deferred: bool = False,
+        max_bytes: int = MIND_LIST_MAX_BYTES,
+        max_wire_bytes: int = MIND_LIST_MAX_WIRE_BYTES,
+        max_body_bytes: int = MIND_LIST_ITEM_BODY_BYTES,
+    ) -> list[dict]:
+        """Bounded listing for mind_outbox_list that enforces strict JSON and wire-frame budgets."""
+        self.flush()
+        bounded_after = max(0, min(2**63 - 1, after))
+        bounded_limit = max(1, min(100, limit))
+        if include_deferred:
+            rows = self.store.q(
+                "SELECT * FROM outbox WHERE id>? AND state IN ('pending','acked','deferred') "
+                "AND (kind!='fyi' OR ?) ORDER BY id LIMIT ?",
+                (bounded_after, int(include_quiet), bounded_limit + 1),
+            )
+        else:
+            rows = self.store.q(
+                "SELECT * FROM outbox WHERE id>? AND state IN ('pending','acked') AND available_at<=? "
+                "AND (kind!='fyi' OR ?) ORDER BY id LIMIT ?",
+                (bounded_after, now(), int(include_quiet), bounded_limit + 1),
+            )
+        has_more = len(rows) > bounded_limit
+        rows = rows[:bounded_limit]
+        marker_reserve = 96
+        wire_reserve = 128
+        items: list[dict] = []
+        for idx, row in enumerate(rows):
+            decoded = self.decode(row)
+            compact = _compact_item(
+                decoded,
+                body_bytes=max_body_bytes,
+                max_item_bytes=max(512, max_bytes - marker_reserve),
+                max_item_wire_bytes=max(512, max_wire_bytes - wire_reserve),
+            )
+            raw_b, wire_b = _json_sizes([*items, compact])
+            if raw_b + marker_reserve > max_bytes or wire_b + wire_reserve > max_wire_bytes:
+                if items:
+                    has_more = True
+                    break
+                # Ensure forward progress on the very first item even for adversarial payloads.
+                shrink = max_body_bytes // 2
+                while shrink >= 0:
+                    compact = _compact_item(
+                        decoded,
+                        body_bytes=shrink,
+                        max_item_bytes=max(512, max_bytes - marker_reserve),
+                        max_item_wire_bytes=max(512, max_wire_bytes - wire_reserve),
+                    )
+                    raw_b, wire_b = _json_sizes([compact])
+                    if raw_b + marker_reserve <= max_bytes and wire_b + wire_reserve <= max_wire_bytes:
+                        break
+                    if shrink == 0:
+                        break
+                    shrink //= 2
+                items.append(compact)
+                if idx + 1 < len(rows):
+                    has_more = True
+                    break
+                continue
+            items.append(compact)
+        if has_more and items:
+            items[-1]["has_more"] = True
+            items[-1]["next_after"] = items[-1]["id"]
+        return items
+
     def leaf_ids(self, ident: int) -> set[int]:
         """Walk nested digests via digest_id to find all original non-digest leaf item IDs."""
         leaves: set[int] = set()
@@ -337,7 +516,7 @@ class Outbox:
             if leaves:
                 resolved = {
                     int(r["id"])
-                    for r in self.store.q("SELECT id FROM outbox WHERE state='resolved'")
+                    for r in self.store.q("SELECT id FROM outbox WHERE state IN ('resolved','superseded')")
                 }
                 if all(cid in woken_ids or cid in resolved for cid in leaves):
                     return True
@@ -381,12 +560,12 @@ class Outbox:
             break
         return soonest
 
-    def ready_unwoken(self, *, stamp: float | None = None, woken_ids: set[int] | None = None, limit: int = 5) -> list[dict]:
+    def ready_unwoken(self, *, stamp: float | None = None, woken_ids: set[int] | None = None, limit: int | None = None) -> list[dict]:
         """Pending non-fyi items ready for proactive owner delivery that have not yet woken this place."""
         at = now() if stamp is None else stamp
         seen = woken_ids or set()
         self.flush(at)
-        cap = max(1, min(20, limit))
+        cap = None if limit is None else max(1, limit)
         ready = []
         for row in self.store.q(
             "SELECT * FROM outbox WHERE state='pending' AND kind!='fyi' AND available_at<=? ORDER BY id",
@@ -395,7 +574,7 @@ class Outbox:
             item = self.decode(row, stamp=at)
             if item["notify"] and not self._is_woken(item, seen):
                 ready.append(item)
-                if len(ready) >= cap:
+                if cap is not None and len(ready) >= cap:
                     break
         return ready
 
