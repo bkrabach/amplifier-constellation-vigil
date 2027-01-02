@@ -19,6 +19,351 @@ KINDS = ("briefing", "decision", "interrupt", "fyi")
 # Sentinel `available_at` timestamp (2100-01-01T00:00:00Z) used while `briefing_times = []`
 # pauses scheduled digests. Re-enabling any briefing time immediately realigns deferred items.
 BRIEFING_PAUSED_AT = 4102444800.0
+# Bounds for `mind_outbox_list` tool output so ACP `tool_call_update` frames stay
+# well below the 65,536-byte connector/runtime limit even after JSON-in-JSON escaping.
+MIND_LIST_MAX_BYTES = 24_000
+MIND_LIST_MAX_WIRE_BYTES = 36_000
+MIND_LIST_ITEM_BODY_BYTES = 6_000
+MIND_LIST_DIGEST_ENTRY_BODY_BYTES = 1_000
+# Continuation cursors for truncated digests are encoded as nonnegative integers above
+# `_DIGEST_CURSOR_BASE` (strictly below 2**53 - 1 for exact JSON/JS integer round-tripping)
+# so `mind_outbox_list(after=...)` keeps its fixed integer-only schema.
+_DIGEST_CURSOR_BASE = 1_000_000_000_000_000
+_DIGEST_CURSOR_STRIDE = 100_000
+_DIGEST_CURSOR_MAX_ID = (2**53 - 1 - _DIGEST_CURSOR_BASE) // _DIGEST_CURSOR_STRIDE
+
+
+def _clip_utf8(text: str, max_bytes: int) -> tuple[str, bool]:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text, False
+    if max_bytes <= 0:
+        return "", True
+    return encoded[:max_bytes].decode("utf-8", errors="ignore"), True
+
+
+def _json_sizes(value: object) -> tuple[int, int]:
+    """Return (raw_utf8_bytes, wire_escaped_utf8_bytes) for a JSON tool payload."""
+    raw = json.dumps(value, ensure_ascii=False)
+    raw_bytes = len(raw.encode("utf-8"))
+    wire_bytes = len(json.dumps(raw, ensure_ascii=False).encode("utf-8"))
+    return raw_bytes, wire_bytes
+
+
+def _encode_digest_cursor(digest_id: int, offset: int) -> int:
+    if (
+        digest_id < 1
+        or digest_id > _DIGEST_CURSOR_MAX_ID
+        or offset < 1
+        or offset >= _DIGEST_CURSOR_STRIDE
+    ):
+        raise ValueError("Digest continuation cursor out of range.")
+    return _DIGEST_CURSOR_BASE + digest_id * _DIGEST_CURSOR_STRIDE + offset
+
+
+def _decode_listing_cursor(after: int) -> tuple[int, int | None, int]:
+    """Decode an `after` cursor into `(row_after, resume_digest_id, resume_offset)`."""
+    bounded = max(0, min(2**63 - 1, after))
+    if bounded >= _DIGEST_CURSOR_BASE:
+        encoded = bounded - _DIGEST_CURSOR_BASE
+        digest_id, offset = divmod(encoded, _DIGEST_CURSOR_STRIDE)
+        if 1 <= digest_id <= _DIGEST_CURSOR_MAX_ID and offset >= 1:
+            return digest_id, digest_id, offset
+        if digest_id >= 1:
+            return digest_id, None, 0
+        return bounded, None, 0
+    return bounded, None, 0
+
+
+def _fits_page(
+    items: list[dict],
+    *,
+    max_bytes: int,
+    max_wire_bytes: int,
+    next_after_sample: int | None = None,
+) -> bool:
+    if not items:
+        return True
+    if next_after_sample is not None:
+        probe = [
+            *items[:-1],
+            {**items[-1], "has_more": True, "next_after": next_after_sample},
+        ]
+    else:
+        probe = items
+    raw_b, wire_b = _json_sizes(probe)
+    return raw_b <= max_bytes and wire_b <= max_wire_bytes
+
+
+def _digest_entries(item: dict) -> list[dict]:
+    raw_entries = item.get("digest_items")
+    if not isinstance(raw_entries, list):
+        try:
+            raw_entries = json.loads(item.get("body") or "[]")
+        except ValueError:
+            raw_entries = []
+    return [entry for entry in raw_entries if isinstance(entry, dict)]
+
+
+def _digest_body_summary(total_entries: int, start_offset: int, shown_count: int) -> str:
+    base = f"Attention digest ({total_entries} item{'s' if total_entries != 1 else ''})"
+    if shown_count <= 0 or (start_offset == 0 and shown_count == total_entries):
+        return base
+    shown_start = start_offset + 1
+    shown_end = start_offset + shown_count
+    return f"{base}; showing {shown_start}-{shown_end} of {total_entries}"
+
+
+def _prepare_digest_entry(entry: dict, body_bytes: int) -> dict:
+    ce = dict(entry)
+    if isinstance(ce.get("body"), str):
+        clipped, was_clipped = _clip_utf8(ce["body"], body_bytes)
+        if was_clipped:
+            ce["body"] = clipped
+            ce["preview_truncated"] = True
+    return ce
+
+
+def _shrink_options(item: dict, orig_options: list, fits) -> tuple[dict, bool]:
+    max_opt_bytes = max((len(o.encode("utf-8")) for o in orig_options if isinstance(o, str)), default=0)
+    opt_limit = max_opt_bytes // 2
+    while True:
+        clipped_opts = [_clip_utf8(o, opt_limit)[0] if isinstance(o, str) else o for o in orig_options]
+        candidate = {**item, "options": clipped_opts, "options_truncated": True}
+        if fits(candidate):
+            return candidate, True
+        if opt_limit == 0:
+            break
+        opt_limit //= 2
+    for count in range(len(orig_options) - 1, -1, -1):
+        candidate = {
+            **item,
+            "options": [_clip_utf8(o, 64)[0] if isinstance(o, str) else o for o in orig_options[:count]],
+            "options_truncated": True,
+            "options_total": len(orig_options),
+        }
+        if fits(candidate):
+            return candidate, True
+    return {**item, "options": [], "options_truncated": True, "options_total": len(orig_options)}, False
+
+
+def _shrink_title(item: dict, fits) -> tuple[dict, bool]:
+    title = item.get("title")
+    if isinstance(title, str) and title:
+        title_limit = len(title.encode("utf-8")) // 2
+        while True:
+            candidate = {**item, "title": _clip_utf8(title, title_limit)[0]}
+            if fits(candidate):
+                return candidate, True
+            if title_limit == 0:
+                break
+            title_limit //= 2
+        return {**item, "title": ""}, False
+    return item, False
+
+
+def _fit_single_digest_entry(entry: dict, *, digest_entry_body_bytes: int, fits) -> dict:
+    """Shrink an oversized first digest entry so pagination always makes forward progress."""
+    shrink = digest_entry_body_bytes // 2
+    while True:
+        ce = _prepare_digest_entry(entry, shrink)
+        if fits(ce):
+            return ce
+        if shrink == 0:
+            break
+        shrink //= 2
+
+    orig_options = ce.get("options")
+    if isinstance(orig_options, list) and orig_options:
+        ce, matched = _shrink_options(ce, orig_options, fits)
+        if matched:
+            return ce
+
+    ce, matched = _shrink_title(ce, fits)
+    if matched:
+        return ce
+
+    core_keys = (
+        "id",
+        "kind",
+        "title",
+        "body",
+        "options",
+        "untrusted",
+        "preview_truncated",
+        "options_truncated",
+        "options_total",
+    )
+    return {k: ce[k] for k in core_keys if k in ce}
+
+
+def _fit_single_standalone_item(
+    decoded: dict,
+    *,
+    max_body_bytes: int,
+    fits,
+) -> tuple[dict, bool]:
+    """Shrink an oversized first standalone item so it satisfies both page byte budgets."""
+    compact = _compact_item(decoded, body_bytes=max_body_bytes)
+    if fits(compact):
+        return compact, True
+
+    orig_options = decoded.get("options")
+    has_options = isinstance(orig_options, list) and bool(orig_options)
+    if has_options and _json_sizes(orig_options)[1] > _json_sizes(compact.get("body", ""))[1]:
+        candidate, matched = _shrink_options(compact, orig_options, fits)
+        if matched:
+            return candidate, True
+
+    body = decoded.get("body")
+    shrink = min(max_body_bytes, len(body.encode("utf-8")) if isinstance(body, str) else 0) // 2
+    while True:
+        compact = _compact_item(decoded, body_bytes=shrink)
+        if fits(compact):
+            return compact, True
+        if shrink == 0:
+            break
+        shrink //= 2
+
+    if has_options:
+        compact, matched = _shrink_options(compact, orig_options, fits)
+        if matched:
+            return compact, True
+
+    compact, matched = _shrink_title(compact, fits)
+    if matched:
+        return compact, True
+
+    for key_set in (
+        (
+            "id",
+            "kind",
+            "state",
+            "title",
+            "body",
+            "options",
+            "available_at",
+            "untrusted",
+            "notify",
+            "is_digest",
+            "audience_scope",
+            "body_truncated",
+            "body_length",
+            "options_truncated",
+            "options_total",
+        ),
+        ("id", "kind", "state", "body", "options", "body_truncated", "options_truncated", "options_total"),
+    ):
+        compact = {k: compact[k] for k in key_set if k in compact}
+        if fits(compact):
+            return compact, True
+
+    return compact, False
+
+
+def _compact_digest(
+    compact: dict,
+    *,
+    digest_entry_body_bytes: int,
+    max_item_bytes: int,
+    max_item_wire_bytes: int,
+    start_offset: int = 0,
+    reserve_pagination: bool = True,
+) -> tuple[dict, int | None]:
+    raw_entries = _digest_entries(compact)
+    total_entries = len(raw_entries)
+    digest_id = int(compact.get("id") or 0)
+    start_offset = max(0, start_offset)
+    remaining = raw_entries[start_offset:]
+    bounded_entries: list[dict] = []
+
+    def _build(entries: list[dict], *, has_more_entries: bool, include_pagination: bool) -> dict:
+        # Avoid duplicating the raw JSON digest blob in `body` alongside `digest_items`.
+        out = {
+            **compact,
+            "body": _digest_body_summary(total_entries, start_offset, len(entries)),
+            "digest_items": entries,
+        }
+        if has_more_entries:
+            out["digest_items_truncated"] = True
+            out["digest_items_offset"] = start_offset
+            out["digest_items_total"] = total_entries
+        elif start_offset > 0:
+            out["digest_items_offset"] = start_offset
+            out["digest_items_total"] = total_entries
+        if include_pagination:
+            next_idx = start_offset + len(entries)
+            if (
+                has_more_entries
+                and 1 <= digest_id <= _DIGEST_CURSOR_MAX_ID
+                and 1 <= next_idx < _DIGEST_CURSOR_STRIDE
+            ):
+                cursor_sample = _encode_digest_cursor(digest_id, next_idx)
+            else:
+                cursor_sample = max(digest_id, _DIGEST_CURSOR_BASE)
+            out["has_more"] = True
+            out["next_after"] = cursor_sample
+        return out
+
+    def _entry_fits(entries: list[dict], *, has_more_entries: bool) -> bool:
+        probe = _build(
+            entries,
+            has_more_entries=has_more_entries,
+            include_pagination=has_more_entries or reserve_pagination,
+        )
+        raw_b, wire_b = _json_sizes([probe])
+        return raw_b <= max_item_bytes and wire_b <= max_item_wire_bytes
+
+    for idx, entry in enumerate(remaining):
+        ce = _prepare_digest_entry(entry, digest_entry_body_bytes)
+        has_more_entries = (idx + 1) < len(remaining)
+        if _entry_fits([*bounded_entries, ce], has_more_entries=has_more_entries):
+            bounded_entries.append(ce)
+            continue
+        if bounded_entries:
+            break
+        ce = _fit_single_digest_entry(
+            entry,
+            digest_entry_body_bytes=digest_entry_body_bytes,
+            fits=lambda candidate, more=has_more_entries: _entry_fits([candidate], has_more_entries=more),
+        )
+        bounded_entries.append(ce)
+        if has_more_entries:
+            break
+
+    next_offset: int | None = start_offset + len(bounded_entries)
+    has_more_entries = next_offset < total_entries
+    if not has_more_entries:
+        next_offset = None
+    result = _build(bounded_entries, has_more_entries=has_more_entries, include_pagination=False)
+    return result, next_offset
+
+
+def _compact_item(
+    item: dict,
+    *,
+    body_bytes: int = MIND_LIST_ITEM_BODY_BYTES,
+    digest_entry_body_bytes: int = MIND_LIST_DIGEST_ENTRY_BODY_BYTES,
+    max_item_bytes: int = MIND_LIST_MAX_BYTES,
+    max_item_wire_bytes: int = MIND_LIST_MAX_WIRE_BYTES,
+) -> dict:
+    compact = dict(item)
+    if compact.get("is_digest"):
+        compacted, _ = _compact_digest(
+            compact,
+            digest_entry_body_bytes=digest_entry_body_bytes,
+            max_item_bytes=max_item_bytes,
+            max_item_wire_bytes=max_item_wire_bytes,
+        )
+        return compacted
+    body = compact.get("body")
+    if isinstance(body, str):
+        clipped, was_clipped = _clip_utf8(body, body_bytes)
+        if was_clipped:
+            compact["body"] = clipped
+            compact["body_truncated"] = True
+            compact["body_length"] = len(body)
+    return compact
 
 
 def clock(value: str) -> tuple[int, int]:
@@ -191,18 +536,37 @@ class Outbox:
                     "SELECT id, state FROM outbox WHERE dedup=?", (window_dedup,))
                 if existing and existing["state"] == "deferred":
                     self.store.run(
-                        "UPDATE outbox SET created=?,title=?,body=?,options_json=?,untrusted=?,exception=? WHERE id=?",
-                        (stamp, title, body, json.dumps(options), int(untrusted), int(exception), existing["id"]))
+                        "UPDATE outbox SET created=?,title=?,body=?,options_json=?,untrusted=?,exception=?,coalesce_key=? WHERE id=?",
+                        (stamp, title, body, json.dumps(options), int(untrusted), int(exception), coalesce_key, existing["id"]))
+                    self.store.run(
+                        "UPDATE outbox SET state='superseded' WHERE state='deferred' AND coalesce_key=? AND id!=?",
+                        (coalesce_key, existing["id"]),
+                    )
                     if owns_transaction:
                         self.store.run("COMMIT")
                     return existing["id"]
+                # Supersede any earlier deferred snapshot (e.g., from quiet-hours deferral or a
+                # missed digest window) so the next digest carries only the latest monitor state.
+                self.store.run(
+                    "UPDATE outbox SET state='superseded' WHERE state='deferred' AND coalesce_key=?",
+                    (coalesce_key,),
+                )
                 if dedup is None and not existing:
                     dedup = window_dedup
+            elif state == "pending" and coalesce_key:
+                # Supersede prior unresolved pending snapshots for the same monitor (preserving
+                # counts_interrupt/interrupt_day for daily budget accounting) so repeated scans
+                # do not accumulate dozens of stale pending rows.
+                self.store.run(
+                    "UPDATE outbox SET state='superseded' WHERE state='pending' AND is_digest=0 "
+                    "AND (coalesce_key=? OR (coalesce_key IS NULL AND dedup IS NULL AND untrusted=1 AND kind=? AND title=?))",
+                    (coalesce_key, kind, title),
+                )
             ident = self.store.run(
-                "INSERT INTO outbox(created,kind,title,body,options_json,state,available_at,dedup,interrupt_day,counts_interrupt,untrusted,exception) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO outbox(created,kind,title,body,options_json,state,available_at,dedup,interrupt_day,counts_interrupt,untrusted,exception,coalesce_key) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (stamp, kind, title, body, json.dumps(options), state, available, dedup, day,
-                 int(interrupting and state == "pending"), int(untrusted), int(exception)))
+                 int(interrupting and state == "pending"), int(untrusted), int(exception), coalesce_key))
             if owns_transaction:
                 self.store.run("COMMIT")
             return ident
@@ -304,6 +668,152 @@ class Outbox:
             "AND (kind!='fyi' OR ?) ORDER BY id LIMIT ?",
             (bounded_after, now(), int(include_quiet), bounded_limit))]
 
+    def _bounded_candidate_rows(
+        self,
+        *,
+        after: int,
+        limit: int,
+        include_quiet: bool,
+        include_deferred: bool,
+        stamp: float,
+    ) -> tuple[list, int, bool]:
+        row_after, resume_digest_id, resume_offset = _decode_listing_cursor(after)
+        bounded_limit = max(1, min(100, limit))
+        if include_deferred:
+            where = "state IN ('pending','acked','deferred') AND (kind!='fyi' OR ?)"
+            filter_params: tuple = (int(include_quiet),)
+        else:
+            where = "state IN ('pending','acked') AND available_at<=? AND (kind!='fyi' OR ?)"
+            filter_params = (stamp, int(include_quiet))
+
+        tail_rows = self.store.q(
+            f"SELECT * FROM outbox WHERE id>? AND {where} ORDER BY id LIMIT ?",
+            (row_after, *filter_params, bounded_limit + 1),
+        )
+        resume_row = (
+            self.store.one(
+                f"SELECT * FROM outbox WHERE id=? AND is_digest=1 AND {where}",
+                (resume_digest_id, *filter_params),
+            )
+            if resume_digest_id is not None
+            else None
+        )
+
+        all_rows = list(tail_rows)
+        active_resume_offset = 0
+        if resume_row is not None and resume_offset < len(_digest_entries(self.decode(resume_row, stamp=stamp))):
+            all_rows = [resume_row, *tail_rows]
+            active_resume_offset = resume_offset
+        return all_rows[:bounded_limit], active_resume_offset, len(all_rows) > bounded_limit
+
+    def listing_bounded(
+        self,
+        *,
+        after: int = 0,
+        limit: int = 50,
+        include_quiet: bool = False,
+        include_deferred: bool = False,
+        max_bytes: int = MIND_LIST_MAX_BYTES,
+        max_wire_bytes: int = MIND_LIST_MAX_WIRE_BYTES,
+        max_body_bytes: int = MIND_LIST_ITEM_BODY_BYTES,
+    ) -> list[dict]:
+        """Bounded listing for mind_outbox_list that enforces strict JSON and wire-frame budgets."""
+        at = now()
+        self.flush(at)
+        rows, active_resume_offset, has_more = self._bounded_candidate_rows(
+            after=after,
+            limit=limit,
+            include_quiet=include_quiet,
+            include_deferred=include_deferred,
+            stamp=at,
+        )
+        items: list[dict] = []
+        next_after_override: int | None = None
+
+        for idx, row in enumerate(rows):
+            decoded = self.decode(row, stamp=at)
+            if decoded.get("is_digest"):
+                start_offset = active_resume_offset if (idx == 0 and active_resume_offset > 0) else 0
+                compact, next_offset = _compact_digest(
+                    dict(decoded),
+                    digest_entry_body_bytes=MIND_LIST_DIGEST_ENTRY_BODY_BYTES,
+                    max_item_bytes=max_bytes,
+                    max_item_wire_bytes=max_wire_bytes,
+                    start_offset=start_offset,
+                )
+                if items:
+                    if next_offset is not None or not _fits_page(
+                        [*items, compact],
+                        max_bytes=max_bytes,
+                        max_wire_bytes=max_wire_bytes,
+                        next_after_sample=max(int(compact["id"]), _DIGEST_CURSOR_BASE),
+                    ):
+                        has_more = True
+                        break
+                    items.append(compact)
+                    continue
+                next_cursor = (
+                    _encode_digest_cursor(int(compact["id"]), next_offset)
+                    if next_offset is not None
+                    else None
+                )
+                digest_pagination_sample = (
+                    next_cursor
+                    if next_cursor is not None
+                    else (max(int(compact["id"]), _DIGEST_CURSOR_BASE) if (has_more or idx + 1 < len(rows)) else None)
+                )
+                if not _fits_page(
+                    [compact],
+                    max_bytes=max_bytes,
+                    max_wire_bytes=max_wire_bytes,
+                    next_after_sample=digest_pagination_sample,
+                ):
+                    break
+                items.append(compact)
+                if next_cursor is not None:
+                    has_more = True
+                    next_after_override = next_cursor
+                    break
+                continue
+
+            compact = _compact_item(decoded, body_bytes=max_body_bytes)
+            if not _fits_page(
+                [*items, compact],
+                max_bytes=max_bytes,
+                max_wire_bytes=max_wire_bytes,
+                next_after_sample=max(int(compact["id"]), _DIGEST_CURSOR_BASE),
+            ):
+                if items:
+                    has_more = True
+                    break
+                # Ensure forward progress on the very first item while strictly honoring both byte budgets.
+                will_have_more = has_more or (idx + 1 < len(rows))
+                compact, fitted = _fit_single_standalone_item(
+                    decoded,
+                    max_body_bytes=max_body_bytes,
+                    fits=lambda candidate, sample=(int(decoded["id"]) if will_have_more else None): _fits_page(
+                        [candidate],
+                        max_bytes=max_bytes,
+                        max_wire_bytes=max_wire_bytes,
+                        next_after_sample=sample,
+                    ),
+                )
+                if not fitted:
+                    break
+                items.append(compact)
+                if idx + 1 < len(rows):
+                    has_more = True
+                    break
+                continue
+            items.append(compact)
+
+        if has_more and items:
+            items[-1]["has_more"] = True
+            items[-1]["next_after"] = (
+                next_after_override if next_after_override is not None else items[-1]["id"]
+            )
+        return items
+
     def leaf_ids(self, ident: int) -> set[int]:
         """Walk nested digests via digest_id to find all original non-digest leaf item IDs."""
         leaves: set[int] = set()
@@ -337,7 +847,7 @@ class Outbox:
             if leaves:
                 resolved = {
                     int(r["id"])
-                    for r in self.store.q("SELECT id FROM outbox WHERE state='resolved'")
+                    for r in self.store.q("SELECT id FROM outbox WHERE state IN ('resolved','superseded')")
                 }
                 if all(cid in woken_ids or cid in resolved for cid in leaves):
                     return True
@@ -381,12 +891,12 @@ class Outbox:
             break
         return soonest
 
-    def ready_unwoken(self, *, stamp: float | None = None, woken_ids: set[int] | None = None, limit: int = 5) -> list[dict]:
+    def ready_unwoken(self, *, stamp: float | None = None, woken_ids: set[int] | None = None, limit: int | None = None) -> list[dict]:
         """Pending non-fyi items ready for proactive owner delivery that have not yet woken this place."""
         at = now() if stamp is None else stamp
         seen = woken_ids or set()
         self.flush(at)
-        cap = max(1, min(20, limit))
+        cap = None if limit is None else max(1, limit)
         ready = []
         for row in self.store.q(
             "SELECT * FROM outbox WHERE state='pending' AND kind!='fyi' AND available_at<=? ORDER BY id",
@@ -395,7 +905,7 @@ class Outbox:
             item = self.decode(row, stamp=at)
             if item["notify"] and not self._is_woken(item, seen):
                 ready.append(item)
-                if len(ready) >= cap:
+                if cap is not None and len(ready) >= cap:
                     break
         return ready
 

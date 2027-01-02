@@ -88,7 +88,7 @@ CREATE TABLE IF NOT EXISTS outbox(
   available_at REAL NOT NULL, dedup TEXT UNIQUE, digest_id INTEGER, acked_at REAL,
   resolved_at REAL, resolution_json TEXT, interrupt_day TEXT, counts_interrupt INTEGER DEFAULT 0,
   untrusted INTEGER NOT NULL DEFAULT 0, exception INTEGER NOT NULL DEFAULT 0,
-  is_digest INTEGER NOT NULL DEFAULT 0);
+  is_digest INTEGER NOT NULL DEFAULT 0, coalesce_key TEXT);
 CREATE INDEX IF NOT EXISTS outbox_state ON outbox(state, available_at);
 """
 
@@ -105,6 +105,9 @@ class Store:
         self.db.executescript(SCHEMA)
         if "tools_seen" not in {row["name"] for row in self.q("PRAGMA table_info(sessions)")}:
             self.run("ALTER TABLE sessions ADD COLUMN tools_seen REAL")
+        if "coalesce_key" not in {row["name"] for row in self.q("PRAGMA table_info(outbox)")}:
+            self.run("ALTER TABLE outbox ADD COLUMN coalesce_key TEXT")
+        self.run("CREATE INDEX IF NOT EXISTS outbox_coalesce ON outbox(coalesce_key, state)")
         if not self.meta_get("tools_seen_backfilled"):
             # Sessions from before this was recorded are unknown, not broken.
             self.run("UPDATE sessions SET tools_seen=COALESCE(tools_seen, updated, created) WHERE turns>=1")
@@ -180,11 +183,11 @@ class Store:
         # Today's budget receipts cannot be pruned even with keep_days=0.
         outbox_cutoff = min(cutoff, now() - 2 * 86400)
         self.run("DELETE FROM outbox WHERE created<? AND id<(SELECT max(id) FROM outbox) "
-                 "AND (state='resolved' OR (state='acked' AND kind!='decision') "
+                 "AND (state IN ('resolved','superseded') OR (state='acked' AND kind!='decision') "
                  "OR (state='digested' AND acked_at IS NOT NULL AND kind!='decision')) "
                  "AND (digest_id IS NULL OR digest_id NOT IN (SELECT id FROM outbox WHERE is_digest=1)) "
                  "AND id NOT IN (SELECT digest_id FROM outbox WHERE digest_id IS NOT NULL "
-                 "AND state NOT IN ('acked','resolved') "
+                 "AND state NOT IN ('acked','resolved','superseded') "
                  "AND NOT (state='digested' AND acked_at IS NOT NULL AND kind!='decision'))", (outbox_cutoff,))
 
     # ---- sessions ------------------------------------------------------------------
