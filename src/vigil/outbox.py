@@ -124,12 +124,12 @@ def _prepare_digest_entry(entry: dict, body_bytes: int) -> dict:
     return ce
 
 
-def _shrink_digest_options(ce: dict, orig_options: list, fits) -> tuple[dict, bool]:
+def _shrink_options(item: dict, orig_options: list, fits) -> tuple[dict, bool]:
     max_opt_bytes = max((len(o.encode("utf-8")) for o in orig_options if isinstance(o, str)), default=0)
     opt_limit = max_opt_bytes // 2
     while True:
         clipped_opts = [_clip_utf8(o, opt_limit)[0] if isinstance(o, str) else o for o in orig_options]
-        candidate = {**ce, "options": clipped_opts, "options_truncated": True}
+        candidate = {**item, "options": clipped_opts, "options_truncated": True}
         if fits(candidate):
             return candidate, True
         if opt_limit == 0:
@@ -137,14 +137,29 @@ def _shrink_digest_options(ce: dict, orig_options: list, fits) -> tuple[dict, bo
         opt_limit //= 2
     for count in range(len(orig_options) - 1, -1, -1):
         candidate = {
-            **ce,
+            **item,
             "options": [_clip_utf8(o, 64)[0] if isinstance(o, str) else o for o in orig_options[:count]],
             "options_truncated": True,
             "options_total": len(orig_options),
         }
         if fits(candidate):
             return candidate, True
-    return {**ce, "options": [], "options_truncated": True, "options_total": len(orig_options)}, False
+    return {**item, "options": [], "options_truncated": True, "options_total": len(orig_options)}, False
+
+
+def _shrink_title(item: dict, fits) -> tuple[dict, bool]:
+    title = item.get("title")
+    if isinstance(title, str) and title:
+        title_limit = len(title.encode("utf-8")) // 2
+        while True:
+            candidate = {**item, "title": _clip_utf8(title, title_limit)[0]}
+            if fits(candidate):
+                return candidate, True
+            if title_limit == 0:
+                break
+            title_limit //= 2
+        return {**item, "title": ""}, False
+    return item, False
 
 
 def _fit_single_digest_entry(entry: dict, *, digest_entry_body_bytes: int, fits) -> dict:
@@ -160,20 +175,13 @@ def _fit_single_digest_entry(entry: dict, *, digest_entry_body_bytes: int, fits)
 
     orig_options = ce.get("options")
     if isinstance(orig_options, list) and orig_options:
-        ce, matched = _shrink_digest_options(ce, orig_options, fits)
+        ce, matched = _shrink_options(ce, orig_options, fits)
         if matched:
             return ce
 
-    if isinstance(ce.get("title"), str) and ce["title"]:
-        title_limit = len(ce["title"].encode("utf-8")) // 2
-        while True:
-            candidate = {**ce, "title": _clip_utf8(ce["title"], title_limit)[0]}
-            if fits(candidate):
-                return candidate
-            if title_limit == 0:
-                break
-            title_limit //= 2
-        ce = {**ce, "title": ""}
+    ce, matched = _shrink_title(ce, fits)
+    if matched:
+        return ce
 
     core_keys = (
         "id",
@@ -187,6 +195,70 @@ def _fit_single_digest_entry(entry: dict, *, digest_entry_body_bytes: int, fits)
         "options_total",
     )
     return {k: ce[k] for k in core_keys if k in ce}
+
+
+def _fit_single_standalone_item(
+    decoded: dict,
+    *,
+    max_body_bytes: int,
+    fits,
+) -> tuple[dict, bool]:
+    """Shrink an oversized first standalone item so it satisfies both page byte budgets."""
+    compact = _compact_item(decoded, body_bytes=max_body_bytes)
+    if fits(compact):
+        return compact, True
+
+    orig_options = decoded.get("options")
+    has_options = isinstance(orig_options, list) and bool(orig_options)
+    if has_options and _json_sizes(orig_options)[1] > _json_sizes(compact.get("body", ""))[1]:
+        candidate, matched = _shrink_options(compact, orig_options, fits)
+        if matched:
+            return candidate, True
+
+    body = decoded.get("body")
+    shrink = min(max_body_bytes, len(body.encode("utf-8")) if isinstance(body, str) else 0) // 2
+    while True:
+        compact = _compact_item(decoded, body_bytes=shrink)
+        if fits(compact):
+            return compact, True
+        if shrink == 0:
+            break
+        shrink //= 2
+
+    if has_options:
+        compact, matched = _shrink_options(compact, orig_options, fits)
+        if matched:
+            return compact, True
+
+    compact, matched = _shrink_title(compact, fits)
+    if matched:
+        return compact, True
+
+    for key_set in (
+        (
+            "id",
+            "kind",
+            "state",
+            "title",
+            "body",
+            "options",
+            "available_at",
+            "untrusted",
+            "notify",
+            "is_digest",
+            "audience_scope",
+            "body_truncated",
+            "body_length",
+            "options_truncated",
+            "options_total",
+        ),
+        ("id", "kind", "state", "body", "options", "body_truncated", "options_truncated", "options_total"),
+    ):
+        compact = {k: compact[k] for k in key_set if k in compact}
+        if fits(compact):
+            return compact, True
+
+    return compact, False
 
 
 def _compact_digest(
@@ -680,10 +752,27 @@ class Outbox:
                         break
                     items.append(compact)
                     continue
+                next_cursor = (
+                    _encode_digest_cursor(int(compact["id"]), next_offset)
+                    if next_offset is not None
+                    else None
+                )
+                digest_pagination_sample = (
+                    next_cursor
+                    if next_cursor is not None
+                    else (max(int(compact["id"]), _DIGEST_CURSOR_BASE) if (has_more or idx + 1 < len(rows)) else None)
+                )
+                if not _fits_page(
+                    [compact],
+                    max_bytes=max_bytes,
+                    max_wire_bytes=max_wire_bytes,
+                    next_after_sample=digest_pagination_sample,
+                ):
+                    break
                 items.append(compact)
-                if next_offset is not None:
+                if next_cursor is not None:
                     has_more = True
-                    next_after_override = _encode_digest_cursor(int(compact["id"]), next_offset)
+                    next_after_override = next_cursor
                     break
                 continue
 
@@ -697,18 +786,20 @@ class Outbox:
                 if items:
                     has_more = True
                     break
-                # Ensure forward progress on the very first item even for adversarial payloads.
-                shrink = max_body_bytes // 2
-                while True:
-                    compact = _compact_item(decoded, body_bytes=shrink)
-                    if _fits_page(
-                        [compact],
+                # Ensure forward progress on the very first item while strictly honoring both byte budgets.
+                will_have_more = has_more or (idx + 1 < len(rows))
+                compact, fitted = _fit_single_standalone_item(
+                    decoded,
+                    max_body_bytes=max_body_bytes,
+                    fits=lambda candidate, sample=(int(decoded["id"]) if will_have_more else None): _fits_page(
+                        [candidate],
                         max_bytes=max_bytes,
                         max_wire_bytes=max_wire_bytes,
-                        next_after_sample=max(int(compact["id"]), _DIGEST_CURSOR_BASE),
-                    ) or shrink == 0:
-                        break
-                    shrink //= 2
+                        next_after_sample=sample,
+                    ),
+                )
+                if not fitted:
+                    break
                 items.append(compact)
                 if idx + 1 < len(rows):
                     has_more = True

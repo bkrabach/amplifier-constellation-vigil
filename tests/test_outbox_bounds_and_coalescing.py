@@ -545,3 +545,98 @@ def test_listing_bounded_digest_continuation_handles_oversized_entries_and_tight
         assert pages >= 4
     finally:
         store.close()
+
+
+def test_mind_outbox_list_bounds_oversized_standalone_decision_before_digest_flush(tmp_path, monkeypatch):
+    import vigil.outbox as outbox_mod
+
+    cfg = make_config(tmp_path)
+    store = Store(cfg.db_path)
+    try:
+        night = stamp("2026-12-16T05:00:00")  # 9:00 PM PST quiet hours -> deferred, no digest flushed yet
+        monkeypatch.setattr(outbox_mod, "now", lambda: night)
+        outbox = Outbox(cfg, store)
+
+        options = [f"opt-{n}-" + ('"\\' * 440) for n in range(12)]
+        decision_body = '"\\' * 500
+        decision_id = outbox.emit(
+            "decision",
+            "Adversarial standalone decision",
+            decision_body,
+            options=options,
+            stamp=night,
+        )
+        trailing_id = outbox.emit("briefing", "Trailing deferred briefing", "Plain text " * 20, stamp=night)
+
+        # Confirm the raw standalone decision exceeds MIND_LIST_MAX_WIRE_BYTES before compaction.
+        raw_decoded = outbox.get(decision_id)
+        assert raw_decoded is not None and raw_decoded["state"] == "deferred"
+        raw_text = json.dumps([raw_decoded], ensure_ascii=False)
+        assert len(json.dumps(raw_text, ensure_ascii=False).encode("utf-8")) > MIND_LIST_MAX_WIRE_BYTES
+
+        mind = Mind(SimpleNamespace(config=cfg, store=store, memory=Memory(store, cfg), decider=None))
+        mind.tokens["owner"] = "owner"
+        mind.scenes["owner"] = OWNER
+
+        async def scenario():
+            try:
+                cursor = 0
+                seen: list[dict] = []
+                pages = 0
+                while True:
+                    page = await mind.call("owner", "mind_outbox_list", {"after": cursor})
+                    pages += 1
+                    assert pages <= 5
+                    _assert_bounded(page)
+                    seen.extend(page)
+                    if not page or not page[-1].get("has_more"):
+                        break
+                    next_after = page[-1]["next_after"]
+                    assert next_after != cursor
+                    cursor = next_after
+
+                assert [item["id"] for item in seen] == [decision_id, trailing_id]
+                assert seen[0]["state"] == "deferred"
+                assert seen[0]["options_truncated"] is True
+                assert seen[0]["body"] == decision_body
+            finally:
+                await mind.close()
+
+        asyncio.run(scenario())
+
+        # Tight budget shrinks both body and options so standalone pagination still makes bounded progress.
+        max_b, max_w = 2_500, 3_500
+        cursor = 0
+        tight_seen: list[dict] = []
+        pages = 0
+        while True:
+            page = outbox.listing_bounded(
+                after=cursor,
+                include_quiet=True,
+                include_deferred=True,
+                max_bytes=max_b,
+                max_wire_bytes=max_w,
+            )
+            pages += 1
+            assert pages <= 5
+            raw = json.dumps(page, ensure_ascii=False)
+            assert len(raw.encode("utf-8")) <= max_b
+            assert len(json.dumps(raw, ensure_ascii=False).encode("utf-8")) <= max_w
+            tight_seen.extend(page)
+            if not page or not page[-1].get("has_more"):
+                break
+            cursor = page[-1]["next_after"]
+        assert [item["id"] for item in tight_seen] == [decision_id, trailing_id]
+        assert tight_seen[0]["options_truncated"] is True
+
+        # Impossibly small budget must never append a first item that breaks either byte budget.
+        impossible = outbox.listing_bounded(
+            after=0,
+            include_quiet=True,
+            include_deferred=True,
+            max_bytes=50,
+            max_wire_bytes=50,
+        )
+        assert impossible == []
+    finally:
+        store.close()
