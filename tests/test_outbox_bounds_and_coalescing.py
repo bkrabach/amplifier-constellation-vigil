@@ -363,3 +363,185 @@ def test_owner_wake_handles_large_outbox_backlog_in_single_wake_without_drip_fee
         assert mind._next_wake(slack_owner) == 0.0
     finally:
         store.close()
+
+
+def test_mind_outbox_list_paginates_truncated_digest_entries_without_loss(tmp_path, monkeypatch):
+    import vigil.outbox as outbox_mod
+
+    cfg = make_config(tmp_path)
+    store = Store(cfg.db_path)
+    try:
+        night = stamp("2026-12-16T05:00:00")  # 9:00 PM PST quiet hours
+        monkeypatch.setattr(outbox_mod, "now", lambda: night)
+        outbox = Outbox(cfg, store)
+
+        # Interleave pending exception items with 20 deferred briefings/decisions whose combined
+        # digest (~30 KB) fits within flush()'s 60 KB cap but exceeds MIND_LIST_MAX_BYTES (24 KB).
+        expected_digest_child_ids: list[int] = []
+        interleaved_before: list[int] = []
+        for idx in range(20):
+            if idx in (5, 13):
+                interleaved_before.append(
+                    outbox.emit("interrupt", f"Urgent before digest {idx}", "Immediate notice", exception=True, stamp=night)
+                )
+            body = f"Owner-facing digest detail #{idx}: " + ("important update " * 55)
+            assert len(body) >= 950
+            if idx % 4 == 0:
+                cid = outbox.emit(
+                    "decision",
+                    f"Decision item {idx:02d} — " + ("approve schedule change " * 4),
+                    body,
+                    options=[f"Approve option {idx}-A " + ("detail " * 15), f"Defer option {idx}-B " + ("detail " * 15)],
+                    stamp=night,
+                )
+            else:
+                cid = outbox.emit(
+                    "briefing",
+                    f"Briefing item {idx:02d} — " + ("daily summary section " * 4),
+                    body,
+                    stamp=night,
+                )
+            expected_digest_child_ids.append(cid)
+
+        morning = stamp("2026-12-16T18:00:00")  # 10:00 AM PST -> flush mints single 20-item digest
+        monkeypatch.setattr(outbox_mod, "now", lambda: morning)
+        outbox.flush(morning)
+        digest_row = store.one("SELECT id, body FROM outbox WHERE is_digest=1")
+        assert digest_row is not None
+        digest_id = digest_row["id"]
+        assert len(json.loads(digest_row["body"])) == 20
+        assert len(digest_row["body"].encode("utf-8")) > MIND_LIST_MAX_BYTES
+
+        trailing_id = outbox.emit("interrupt", "Trailing item after digest", "Fresh notice", exception=True, stamp=morning)
+
+        mind = Mind(SimpleNamespace(config=cfg, store=store, memory=Memory(store, cfg), decider=None))
+        mind.tokens["owner"] = "owner"
+        mind.scenes["owner"] = OWNER
+
+        async def scenario():
+            try:
+                cursor = 0
+                pages = 0
+                standalone_ids: list[int] = []
+                digest_slices: list[dict] = []
+                seen_digest_entries: list[dict] = []
+                while True:
+                    page = await mind.call("owner", "mind_outbox_list", {"after": cursor})
+                    pages += 1
+                    assert pages <= 20
+                    _assert_bounded(page)
+                    for item in page:
+                        if item["id"] == digest_id:
+                            digest_slices.append(item)
+                            seen_digest_entries.extend(item["digest_items"])
+                        else:
+                            standalone_ids.append(item["id"])
+                    if not page or not page[-1].get("has_more"):
+                        break
+                    next_after = page[-1]["next_after"]
+                    assert isinstance(next_after, int) and 0 <= next_after < 2**53
+                    assert next_after != cursor
+                    cursor = next_after
+
+                # Digest was split across multiple bounded pages, yet every entry and every
+                # surrounding standalone item was delivered exactly once in exact order.
+                assert len(digest_slices) >= 2
+                assert digest_slices[0]["digest_items_truncated"] is True
+                assert digest_slices[0]["digest_items_offset"] == 0
+                assert digest_slices[0]["digest_items_total"] == 20
+                assert digest_slices[0]["body"].startswith("Attention digest (20 items); showing 1-")
+                assert "digest_items_truncated" not in digest_slices[-1]
+                assert digest_slices[-1]["digest_items_offset"] > 0
+                assert digest_slices[-1]["digest_items_total"] == 20
+                assert [entry["id"] for entry in seen_digest_entries] == expected_digest_child_ids
+                assert standalone_ids == [*interleaved_before, trailing_id]
+
+                # Verify limit=1 transitions cleanly from the final digest slice to the trailing row.
+                first_single = outbox.listing_bounded(after=interleaved_before[-1], limit=1, include_quiet=True, include_deferred=True)
+                _assert_bounded(first_single)
+                assert len(first_single) == 1 and first_single[0]["id"] == digest_id
+                assert first_single[0]["has_more"] is True
+                mid_cursor = first_single[0]["next_after"]
+                assert mid_cursor > digest_id
+
+                # If the digest is resolved before the caller resumes with the continuation cursor,
+                # pagination skips the resolved digest and continues directly with trailing items.
+                outbox.transition(digest_id, "resolve", {"note": "handled"})
+                resumed_after_resolve = await mind.call("owner", "mind_outbox_list", {"after": mid_cursor})
+                _assert_bounded(resumed_after_resolve)
+                assert [item["id"] for item in resumed_after_resolve] == [trailing_id]
+                assert "has_more" not in resumed_after_resolve[-1]
+            finally:
+                await mind.close()
+
+        asyncio.run(scenario())
+    finally:
+        store.close()
+
+
+def test_listing_bounded_digest_continuation_handles_oversized_entries_and_tight_budget(tmp_path, monkeypatch):
+    import vigil.outbox as outbox_mod
+
+    cfg = make_config(tmp_path)
+    store = Store(cfg.db_path)
+    try:
+        night = stamp("2026-12-16T05:00:00")
+        monkeypatch.setattr(outbox_mod, "now", lambda: night)
+        outbox = Outbox(cfg, store)
+
+        # Include an adversarial decision entry (12 x 900-char quoted options) alongside normal entries.
+        child_ids = [
+            outbox.emit(
+                "decision",
+                "Adversarial decision",
+                '"\\' * 500,
+                options=[f'opt-{n}-' + ('"\\' * 440) for n in range(12)],
+                stamp=night,
+            ),
+            outbox.emit("briefing", "Second entry", "Plain text " * 90, stamp=night),
+            outbox.emit("briefing", "Third entry", "Final text " * 90, stamp=night),
+        ]
+        morning = stamp("2026-12-16T18:00:00")
+        monkeypatch.setattr(outbox_mod, "now", lambda: morning)
+        outbox.flush(morning)
+        digest_id = store.one("SELECT id FROM outbox WHERE is_digest=1")["id"]
+        after_id = outbox.emit("fyi", "After digest", "short", stamp=morning)
+
+        # Paginate with a tight budget (2500 raw / 3500 wire bytes) and verify forward progress
+        # on every page with zero dropped entries and strict byte-budget compliance.
+        max_b, max_w = 2_500, 3_500
+        cursor = 0
+        seen_children: list[int] = []
+        seen_other: list[int] = []
+        pages = 0
+        while True:
+            page = outbox.listing_bounded(
+                after=cursor,
+                limit=1,
+                include_quiet=True,
+                include_deferred=True,
+                max_bytes=max_b,
+                max_wire_bytes=max_w,
+            )
+            pages += 1
+            assert pages <= 10
+            raw = json.dumps(page, ensure_ascii=False)
+            assert len(raw.encode("utf-8")) <= max_b
+            assert len(json.dumps(raw, ensure_ascii=False).encode("utf-8")) <= max_w
+            for item in page:
+                if item["id"] == digest_id:
+                    assert len(item["digest_items"]) >= 1
+                    seen_children.extend(e["id"] for e in item["digest_items"])
+                else:
+                    seen_other.append(item["id"])
+            if not page or not page[-1].get("has_more"):
+                break
+            next_after = page[-1]["next_after"]
+            assert next_after != cursor
+            cursor = next_after
+
+        assert seen_children == child_ids
+        assert seen_other == [after_id]
+        assert pages >= 4
+    finally:
+        store.close()
